@@ -194,12 +194,24 @@ def _append_markdown_history(markdown, history, delta):
                     else "Первый прогон в этой папке отчётов - сравнивать не с чем.")
     markdown += ["", "| Дата | Оценка | high+critical | Gate |", "|---|---|---|---|"]
     for entry in history:
+        if not isinstance(entry, dict):
+            continue
         values = entry.get("severities", {})
-        high_count = int(values.get("high", 0)) + int(values.get("critical", 0))
+        values = values if isinstance(values, dict) else {}
+        high_count = _history_count(values.get("high")) + _history_count(values.get("critical"))
+        score = _history_score(entry.get("score"))
         mark = " - текущий" if entry.get("current") else ""
         markdown.append(f"| {_markdown_cell(entry.get('date', '?'))}{mark} | "
-                        f"{entry.get('score', '?')} | {high_count} | "
-                        f"{'OK' if entry.get('gate') else 'FAILED'} |")
+                        f"{score} | {high_count} | "
+                        f"{'OK' if entry.get('gate') is True else 'FAILED'} |")
+
+
+def _history_count(value):
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _history_score(value):
+    return value if type(value) is int and 0 <= value <= 100 else "?"
 
 
 def _append_markdown_findings(markdown, findings):
@@ -333,13 +345,19 @@ def _history_html(report):
                   else "<p>Первый прогон в этой папке отчётов - сравнивать не с чем.</p>")
     rows = []
     for entry in report.history:
-        high_count = int(entry.get("severities", {}).get("high", 0)) \
-            + int(entry.get("severities", {}).get("critical", 0))
+        if not isinstance(entry, dict):
+            continue
+        severities = entry.get("severities", {})
+        severities = severities if isinstance(severities, dict) else {}
+        high_count = _history_count(severities.get("high")) \
+            + _history_count(severities.get("critical"))
+        score = html.escape(str(_history_score(entry.get("score"))))
+        suppressed = _history_count(entry.get("suppressed"))
         rows.append(
             f"<tr><td>{html.escape(str(entry.get('date', '?')))}"
-            f"{' - текущий' if entry.get('current') else ''}</td><td>{entry.get('score', '?')}</td>"
-            f"<td>{high_count}</td><td>{int(entry.get('suppressed', 0))}</td>"
-            f"<td>{'OK' if entry.get('gate') else 'FAILED'}</td></tr>")
+            f"{' - текущий' if entry.get('current') else ''}</td><td>{score}</td>"
+            f"<td>{high_count}</td><td>{suppressed}</td>"
+            f"<td>{'OK' if entry.get('gate') is True else 'FAILED'}</td></tr>")
     return (f"<h2>Динамика проверок</h2>{delta_html}<table>"
             f"<tr><th>Дата<th>Оценка<th>high+critical<th>Исключено<th>Gate</tr>"
             f"{''.join(rows)}</table>")

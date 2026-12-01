@@ -112,6 +112,7 @@ def _record_file_error(coverage, root, path, reason, error):
 
 def iter_files(root, cfg, suffixes=None, skip=None, label="", coverage=None):
     root = Path(root)
+    root_resolved = root.resolve()
     ex = set(cfg["scan"]["exclude_dirs"])
     excluded_paths = [Path(path).resolve() for path in cfg["scan"].get("_exclude_paths", [])]
     limit = cfg["scan"]["max_file_kb"] * 1024
@@ -136,7 +137,22 @@ def iter_files(root, cfg, suffixes=None, skip=None, label="", coverage=None):
         directories[:] = [name for name in directories if not excluded(directory / name)]
         for name in filenames:
             path = directory / name
-            if excluded(path) or (suffixes and path.suffix not in suffixes):
+            if excluded(path):
+                continue
+            try:
+                resolved = path.resolve(strict=True)
+            except (OSError, RuntimeError) as error:
+                _record_file_error(coverage, root, path, "path-error", error)
+                continue
+            if resolved != root_resolved and root_resolved not in resolved.parents:
+                if coverage is not None:
+                    coverage.add_issue(CoverageIssue(
+                        rel(root, path), "external-path",
+                        "Разрешённый путь указывает за пределы репозитория.",
+                        True))
+                continue
+            path = resolved
+            if suffixes and path.suffix not in suffixes:
                 continue
             try:
                 file_stat = path.stat()

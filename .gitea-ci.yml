@@ -1,6 +1,7 @@
-# Gitea Actions / GitLab CI (self-hosted): запуск на каждый push и merge request
+# Не запускаем код недоверенных PR на постоянном self-hosted runner.
+# Для проверок PR используйте изолированный ephemeral runner.
 name: quality-audit
-on: [push, pull_request]
+on: [push]
 jobs:
   audit:
     runs-on: self-hosted

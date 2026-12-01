@@ -20,7 +20,7 @@ from codeaudit.scanners import (_checked_output, builtin_patterns, builtin_pytho
                                 builtin_secrets, tool_ruff)
 from codeaudit.suppressions import SuppressedFinding, apply_suppressions, load_suppressions
 from pipeline import (_finding_lifecycle, _finding_records, _progress_text, _quality_gate,
-                      _repo_identity, main as run_pipeline)
+                      _repo_identity, _valid_history_entry, main as run_pipeline)
 from run import default_report_dir
 
 
@@ -285,6 +285,26 @@ class ScanTests(unittest.TestCase):
                      for path in iter_files(root, cfg, {".py"})}
             self.assertEqual(found, {"keep.py"})
 
+    def test_file_iterator_rejects_resolved_paths_outside_repository(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            external = Path(directory) / "external.py"
+            external.write_text("pass\n", encoding="utf-8")
+            candidate = root / "linked.py"
+            candidate.write_text("pass\n", encoding="utf-8")
+            original_resolve = Path.resolve
+            coverage = ScanCoverage()
+
+            def resolve(path, strict=False):
+                return external if path == candidate else original_resolve(path, strict=strict)
+
+            with patch.object(Path, "resolve", resolve):
+                files = list(iter_files(root, load_config(None), {".py"}, coverage=coverage))
+        self.assertEqual(files, [])
+        self.assertTrue(coverage.has_errors)
+        self.assertEqual(coverage.as_dict()["issues"][0]["reason"], "external-path")
+
     def test_file_coverage_reports_size_limit_without_blocking_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -424,6 +444,35 @@ class CacheTests(unittest.TestCase):
 
 
 class SafetyAndIdentityTests(unittest.TestCase):
+    def test_history_entry_rejects_untrusted_score_and_invalid_counts(self):
+        valid = {"repo_id": "repo", "date": "now", "score": 100, "gate": True,
+                 "severities": {"high": 0}, "suppressed": 0}
+        self.assertTrue(_valid_history_entry(valid))
+        self.assertFalse(_valid_history_entry({**valid, "score": "<script>alert(1)</script>"}))
+        self.assertFalse(_valid_history_entry({**valid, "severities": {"high": "<script>"}}))
+
+    def test_pipeline_ignores_cache_in_repository_output_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            (root / "app.py").write_text("eval(input())\n", encoding="utf-8")
+            out = root / "report"
+            cache_loader = patch("pipeline.cache_load", side_effect=AssertionError("cache should be disabled"))
+            with cache_loader as mocked_cache, \
+                    patch("pipeline.tool_ruff", return_value=None), \
+                    patch("pipeline.tool_bandit", return_value=None), \
+                    patch("pipeline.tool_semgrep", return_value=None), \
+                    patch("pipeline.tool_gitleaks", return_value=None), \
+                    patch("pipeline.tool_shellcheck", return_value=None), \
+                    patch("pipeline.collect_tool_versions", return_value=({}, {})), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                result = run_pipeline([str(root), "--out", str(out)])
+            report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+        mocked_cache.assert_not_called()
+        self.assertEqual(result, 1)
+        self.assertTrue(any(item["rule"] == "dangerous-eval" for item in report["findings"]))
+        self.assertTrue(any("Кэш отключён" in note for note in report["summary"]["notes"]))
+
     def test_quality_gate_fails_when_scan_is_incomplete(self):
         score, high, passed = _quality_gate([], load_config(None), scan_complete=False)
         self.assertEqual((score, high, passed), (100, 0, False))
@@ -613,6 +662,23 @@ class UsabilityTests(unittest.TestCase):
             second.mkdir(parents=True)
             self.assertEqual(default_report_dir(first), default_report_dir(first))
             self.assertNotEqual(default_report_dir(first), default_report_dir(second))
+
+    def test_html_report_escapes_history_score_and_sanitizes_counters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "report"
+            write_reports(
+                out, Path(directory), [], 100, True, [],
+                history=[{
+                    "date": '<img src=x onerror="alert(1)">',
+                    "score": '<script>alert(1)</script>',
+                    "gate": True,
+                    "severities": {"high": "<script>", "critical": []},
+                    "suppressed": "<script>",
+                }])
+            report = (out / "report.html").read_text(encoding="utf-8")
+        self.assertNotIn("<script>alert(1)</script>", report)
+        self.assertNotIn("<img src=x", report)
+        self.assertIn("&lt;img", report)
 
 
 if __name__ == "__main__":

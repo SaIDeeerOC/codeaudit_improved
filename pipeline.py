@@ -62,6 +62,25 @@ def _finding_records(findings, fingerprints=None):
     } for finding in findings]
 
 
+def _valid_history_entry(entry):
+    if not isinstance(entry, dict):
+        return False
+    score = entry.get("score")
+    if type(score) is not int or not 0 <= score <= 100:
+        return False
+    if not isinstance(entry.get("repo_id"), str) or not isinstance(entry.get("date"), str):
+        return False
+    if type(entry.get("gate")) is not bool:
+        return False
+    severities = entry.get("severities")
+    if not isinstance(severities, dict) or any(
+            not isinstance(name, str) or type(count) is not int or count < 0
+            for name, count in severities.items()):
+        return False
+    suppressed = entry.get("suppressed", 0)
+    return type(suppressed) is int and suppressed >= 0
+
+
 def _finding_lifecycle(current, previous_entries, scan_complete, fingerprints=None):
     empty = {"available": False, "new": [], "reopened": [], "resolved": []}
     if not scan_complete:
@@ -204,8 +223,10 @@ def main(argv=None):
 
     started = time.monotonic()
     outdir.mkdir(parents=True, exist_ok=True)
-    cache = None if args.no_cache else cache_load(outdir, args.config)
     findings, notes, failed_stages = [], [], []
+    cache = None if args.no_cache or relative_out is not None else cache_load(outdir, args.config)
+    if relative_out is not None and not args.no_cache:
+        notes.append("Кэш отключён: каталог отчёта расположен внутри проверяемого репозитория.")
     coverage = ScanCoverage()
     tool_versions, version_errors = collect_tool_versions()
     for name, error in version_errors.items():
@@ -314,10 +335,12 @@ def main(argv=None):
     history_text = history_path.read_text(encoding="utf-8") if history_path.exists() else ""
     for line in history_text.splitlines():
         try:
-            previous.append(json.loads(line))
+            entry = json.loads(line)
         except json.JSONDecodeError:
             continue
-    previous_same = [entry for entry in previous if entry.get("repo_id") == repo_id]
+        if _valid_history_entry(entry):
+            previous.append(entry)
+    previous_same = [entry for entry in previous if entry["repo_id"] == repo_id]
     finding_changes = _finding_lifecycle(all_findings, previous_same, scan_complete, fingerprint_map)
     records = _finding_records(all_findings, fingerprint_map)
     entry = {"date": time.strftime("%Y-%m-%dT%H:%M:%S"), "repo": root.name, "repo_id": repo_id,
