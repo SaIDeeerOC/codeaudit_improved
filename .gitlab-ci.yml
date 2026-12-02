@@ -1,0 +1,27 @@
+stages:
+  - test
+  - quality-gate
+
+variables:
+  CODEAUDIT_OUT: "report"
+
+unit-tests:
+  stage: test
+  image: python:3.11
+  script:
+    - python -m unittest discover -s tests
+
+quality-gate:
+  stage: quality-gate
+  image: python:3.11
+  script:
+    - python pipeline.py . --out "$CODEAUDIT_OUT" --config config.toml --no-progress
+  allow_failure: true
+  artifacts:
+    when: always
+    paths:
+      - report/
+    expire_in: 1 week
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

@@ -18,6 +18,16 @@ DEFAULTS = {
             "weak_messages": ["wip", "fix", "fixes", "update", "test", "asd", "qwe", "temp", "."]},
     "style": {"max_line_length": 120, "max_complexity": 10, "max_function_lines": 80, "max_args": 7},
     "tools": {"semgrep_config": "semgrep-rules", "offline": True, "required": [], "versions": {}},
+    "scanning": {"rules": {
+        "new_secrets": True,
+        "go_rules": True,
+        "rust_rules": True,
+        "ruby_rules": True,
+        "csharp_rules": True,
+        "style_magic_numbers": False,
+        "style_commented_code": False,
+        "style_dead_code": False,
+    }},
 }
 
 
@@ -71,6 +81,17 @@ def _validate_config(cfg):
         for part in constraint.split(","):
             if not re.fullmatch(r"\s*(?:==|!=|>=|<=|>|<|~=)\s*\d+(?:\.\d+)*\s*", part):
                 raise ValueError(f"неверное ограничение версии для {name}: {constraint}")
+
+    rules = cfg["scanning"]["rules"]
+    known_rules = {
+        "new_secrets", "go_rules", "rust_rules", "ruby_rules", "csharp_rules",
+        "style_magic_numbers", "style_commented_code", "style_dead_code",
+    }
+    if not isinstance(rules, dict) or set(rules) - known_rules:
+        raise ValueError("[scanning].rules содержит неизвестные параметры")
+    for name, value in rules.items():
+        if not isinstance(value, bool):
+            raise ValueError(f"[scanning].rules.{name} должен быть логическим значением")
 
 
 def load_config(path):

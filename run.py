@@ -9,6 +9,7 @@
 Используется стандартная библиотека Python; поддерживаются Windows, Linux и macOS.
 """
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ import webbrowser
 from pathlib import Path
 
 from codeaudit.config import load_config
+from codeaudit.core import SEV
 
 HERE = Path(__file__).resolve().parent
 
@@ -152,6 +154,61 @@ def action_check(repo=None):
             webbrowser.open((out / "report.html").as_uri())
     pause()
 
+
+def action_last_findings(repo=None):
+    print()
+    if repo is None:
+        repo = ask_path("Путь к папке репозитория (или Enter для отмены): ")
+        if repo is None:
+            warn("Отменено.")
+            pause()
+            return
+    repo = Path(repo).expanduser()
+    if not repo.is_dir():
+        err(f"Каталог не найден: {repo}")
+        pause()
+        return
+    report_dir = default_report_dir(repo)
+    report_json = report_dir / "report.json"
+    if not report_json.exists():
+        err(f"Отчёт не найден: {report_json}")
+        print(f"{C_DIM}Запустите проверку репозитория (пункт 2) или укажите папку с отчётом.{C_END}")
+        pause()
+        return
+    try:
+        data = json.loads(report_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        err(f"Не удалось прочитать отчёт: {error}")
+        pause()
+        return
+    summary = data.get("summary", {})
+    print(f"Репозиторий: {summary.get('repo', repo.name)}")
+    print(f"Дата: {summary.get('date', '?')}  Оценка: {summary.get('score', '?')}/100  "
+          f"Gate: {'ПРОЙДЕН' if summary.get('gate_passed') else 'НЕ ПРОЙДЕН'}")
+    print(f"Находок: {len(data.get('findings', []))}  "
+          f"(по критичности: {summary.get('by_severity', {})})")
+    print(f"Исключено: {summary.get('suppressed_count', 0)}  Baseline: {summary.get('baseline_count', 0)}")
+    print()
+    by_sev = {}
+    for finding in data.get("findings", []):
+        by_sev.setdefault(finding["severity"], []).append(finding)
+    for severity in reversed(SEV):
+        items = by_sev.get(severity, [])
+        if not items:
+            continue
+        print(f"--- {severity.upper()} ({len(items)}) ---")
+        for finding in items[:20]:
+            location = finding.get("file") or f"commit {finding.get('commit','')}"
+            line = f":{finding.get('line',0)}" if finding.get("line") else ""
+            print(f"  {finding.get('tool')}/{finding.get('rule')}  {location}{line}  — {finding.get('message')}")
+        if len(items) > 20:
+            print(f"  ... и ещё {len(items) - 20}")
+        print()
+    if (report_dir / "report.html").exists():
+        ans = input(f"{C_DIM}Открыть отчёт в браузере? [Y/n]: {C_END}").strip().lower()
+        if ans in ("", "y", "yes", "д"):
+            webbrowser.open((report_dir / "report.html").as_uri())
+    pause()
 
 
 EDITABLE = {
@@ -305,6 +362,7 @@ def show_banner():
     print("  3 — Посмотреть и поменять пороги (config.toml)")
     print("  4 — Справка: где отчёты и что читать дальше")
     print("  5 — Проверить готовность окружения")
+    print("  6 — Показать находки последнего прогона из папки отчётов")
     print("  0 — Выход")
 
 
@@ -333,6 +391,8 @@ def menu():
             action_help()
         elif choice == "5":
             action_doctor()
+        elif choice == "6":
+            action_last_findings()
         elif choice in ("0", "q", "Q", "exit"):
             print("Пока!")
             return 0

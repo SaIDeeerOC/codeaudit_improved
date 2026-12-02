@@ -1,0 +1,10 @@
+repos:
+  - repo: local
+    hooks:
+      - id: codeaudit
+        name: CodeAudit quality gate
+        entry: python pipeline.py
+        language: system
+        pass_filenames: false
+        args: [".", "--out", ".codeaudit-precommit-report", "--no-cache", "--no-progress"]
+        stages: [commit]

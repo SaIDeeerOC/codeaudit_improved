@@ -68,9 +68,9 @@ python3 run.py          # Windows: run.bat (двойной клик, затем 
 | Стадия | Внешний инструмент (если есть) | Встроенная реализация |
 |---|---|---|
 | Ошибки | ruff (F, B, E9) | синтаксис через `ast`, изменяемые аргументы по умолчанию, assert на кортеже, переопределённые функции |
-| Уязвимости | bandit, semgrep (локальные правила) | eval/exec, shell=True, SQL-инъекции, pickle/yaml.load, слабые хеши, отключённый TLS, debug; правила для JS/TS, C/C++, PHP, Java, shell |
+| Уязвимости | bandit, semgrep (локальные правила) | eval/exec, shell=True, SQL-инъекции, pickle/yaml.load, слабые хеши, отключённый TLS, debug; правила для JS/TS, C/C++, PHP, Java, shell, Go (Gob, SSRF, exec.Command), Rust (unsafe, thread_rng), Ruby (Marshal.load, system), C# (BinaryFormatter, Process.Start) |
 | Стиль (линтер) | ruff (E, W, N, C90), shellcheck | неиспользуемые и `*`-импорты, сложность, длина функций и строк, имена, сравнение с None, пробелы, EOF, отступы, TODO |
-| Секреты | gitleaks | 11 видов секретов (см. ниже) |
+| Секреты | gitleaks | 18 видов секретов (см. ниже) |
 | История Git | gitleaks | секреты во всех коммитах (включая удалённые), запрещённые файлы, крупные объекты, массивные коммиты, слабые сообщения, даты из будущего, неподписанные коммиты, подозрительные авторы |
 
 Детектор секретов находит 11 видов: ключи AWS (access и secret), приватные ключи,
@@ -156,6 +156,9 @@ python3 pipeline.py --show-baseline report/baseline.json
 python3 tools/test_python_matrix.py --python C:\Python311\python.exe --python C:\Python314\python.exe
 docker build -t codeaudit . && docker run --rm -v $PWD:/repo -v $PWD/report:/report codeaudit
 cp pre-push-hook.sh .git/hooks/pre-push && chmod +x .git/hooks/pre-push   # проверка перед push
+python3 pipeline.py /путь/к/репо --out report --format csv,junit          # только CSV и JUnit
+python3 pipeline.py /путь/к/репо --out report --severity-threshold high   # в отчёте только high/critical
+python3 pipeline.py /путь/к/репо --out report --quiet --no-progress       # минимальный вывод, без прогресс-бара
 ```
 
 Локальный тестовый runner запускает набор последовательно на каждой указанной версии Python 3.11+
@@ -164,9 +167,13 @@ cp pre-push-hook.sh .git/hooks/pre-push && chmod +x .git/hooks/pre-push   # пр
 CI: `.gitea-ci.yml` запускается на push (нужна полная история `fetch-depth: 0`).
 Он не запускает код pull request на постоянном self-hosted runner; для PR используйте
 изолированный ephemeral runner.
-Отдельный workflow `.github/workflows/external-tools.yml` устанавливает зафиксированные версии
-необязательных анализаторов и запускает интеграционные тесты; локальный запуск и CI Gitea
-не требуют этих инструментов.
+`.github/workflows/codeaudit.yml` — GitHub Actions на push и PR: тесты, код-аудит и
+загрузка отчёта как артефакта. Внешние анализаторы (Ruff, Bandit, Semgrep, Gitleaks,
+ShellCheck) устанавливаются с `continue-on-error` и не обязательны.
+`.gitlab-ci.yml` — GitLab CI: этапы `test` и `quality-gate`, отчёты сохраняются как
+артефакты, задание `quality-gate` не bloqueет слияние (`allow_failure`).
+`.pre-commit-config.yaml` — pre-commit-хук, запускающий quality gate перед коммитом.
+Локальный запуск и CI Gitea не требуют внешних инструментов.
 
 Чтобы потребовать Bandit и ограничить его версию, добавьте в `config.toml`:
 

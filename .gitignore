@@ -5,3 +5,4 @@ reports/
 __pycache__/
 *.pyc
 .scan_cache.json
+.kilo/

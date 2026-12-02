@@ -23,7 +23,7 @@ for stream in (sys.stdout, sys.stderr):
 from codeaudit.cache import CACHEABLE, cache_load, cache_save, cached_stage
 from codeaudit.baseline import baseline_diff, build_baseline, load_baseline, write_baseline
 from codeaudit.config import load_config
-from codeaudit.core import ScanCoverage, atomic_write_text
+from codeaudit.core import ScanCoverage, SEV, atomic_write_text
 from codeaudit.fingerprints import fingerprinted_findings
 from codeaudit.history import git_audit
 from codeaudit.provenance import build_provenance, collect_tool_versions, version_satisfies
@@ -110,7 +110,7 @@ def _progress_text(completed, total, name, elapsed, width=20):
 
 
 class _StageProgress:
-    def __init__(self, completed, total, name, started):
+    def __init__(self, completed, total, name, started, no_progress=False):
         self.completed = completed
         self.total = total
         self.name = name
@@ -118,6 +118,7 @@ class _StageProgress:
         self.stop_event = threading.Event()
         self.thread = None
         self.failed = False
+        self.no_progress = no_progress
 
     def _render(self):
         elapsed = time.monotonic() - self.started
@@ -125,7 +126,7 @@ class _StageProgress:
               end="", file=sys.stderr, flush=True)
 
     def __enter__(self):
-        if sys.stderr.isatty():
+        if not self.no_progress and sys.stderr.isatty():
             self._render()
             self.thread = threading.Thread(target=self._tick, daemon=True)
             self.thread.start()
@@ -151,6 +152,12 @@ def main(argv=None):
     parser.add_argument("repo", nargs="?")
     parser.add_argument("--out", default="report")
     parser.add_argument("--config")
+    parser.add_argument("--format", default=None,
+                        help="форматы отчётов: json,md,html,sarif,csv,junit,all "
+                             "(по умолчанию все существующие: json,md,html,sarif)")
+    parser.add_argument("--severity-threshold", choices=SEV, default=None,
+                        help="показывать в отчёте находки не ниже указанной критичности; "
+                             "оценка и quality gate считаются по всем находкам без изменений")
     parser.add_argument("--baseline", help="путь к локальному baseline находок")
     parser.add_argument("--update-baseline", action="store_true",
                         help="показать diff и явно обновить baseline после полного сканирования")
@@ -159,7 +166,24 @@ def main(argv=None):
                         help="TOML-файл исключений; по умолчанию используется .codeaudit-suppressions.toml в репозитории")
     parser.add_argument("--no-cache", action="store_true",
                         help="сканировать все файлы заново, не использовать кэш прошлого прогона")
+    parser.add_argument("--quiet", action="store_true", help="минимальный вывод в консоль")
+    parser.add_argument("--verbose", action="store_true", help="подробный вывод в консоль")
+    parser.add_argument("--no-progress", action="store_true",
+                        help="отключить прогресс-бар (полезно в не-tty и CI режимах)")
     args = parser.parse_args(argv)
+
+    allowed_formats = {"json", "md", "html", "sarif", "csv", "junit", "all"}
+    if args.format:
+        formats = {item.strip() for item in args.format.split(",") if item.strip()}
+        unknown = formats - allowed_formats
+        if unknown:
+            parser.error(f"неизвестные форматы --format: {', '.join(sorted(unknown))}; "
+                         f"допустимые: {', '.join(sorted(allowed_formats))}")
+        if "all" in formats:
+            formats = {"json", "md", "html", "sarif", "csv", "junit"}
+    else:
+        formats = {"json", "md", "html", "sarif"}
+
     if args.show_baseline:
         try:
             baseline = load_baseline(args.show_baseline)
@@ -254,10 +278,12 @@ def main(argv=None):
     ]
     reused_total = 0
     for index, (name, function, coverage_aware) in enumerate(stages):
-        print(f"[..] {name}: работаю...", flush=True)
+        if not args.quiet:
+            print(f"[..] {name}: работаю...", flush=True)
         stage_started = time.monotonic()
         stage_failed = False
-        with _StageProgress(index, len(stages), name, stage_started) as stage_progress:
+        with _StageProgress(index, len(stages), name, stage_started,
+                            no_progress=args.no_progress) as stage_progress:
             try:
                 if cache is not None and name in CACHEABLE:
                     result, reused = cached_stage(name, function, root, cfg, cache, coverage=coverage)
@@ -279,10 +305,12 @@ def main(argv=None):
             notes.append(f"{name}: не установлен или не настроен - пропущен")
             if name in required_tools:
                 requirement_failures.add(name)
-            print(f"[--] {name}: пропущен (не установлен/не настроен)", flush=True)
+            if not args.quiet:
+                print(f"[--] {name}: пропущен (не установлен/не настроен)", flush=True)
             continue
-        print(f"[ok] {name}: {len(result)}" +
-              (f" (файлов из кэша: {reused})" if reused else ""))
+        if not args.quiet:
+            print(f"[ok] {name}: {len(result)}" +
+                  (f" (файлов из кэша: {reused})" if reused else ""))
         findings.extend(result)
 
     if cache is not None:
@@ -379,12 +407,16 @@ def main(argv=None):
     separator = "\n" if history_text and not history_text.endswith("\n") else ""
     atomic_write_text(history_path, history_text + separator + json.dumps(entry, ensure_ascii=False) + "\n")
     elapsed = time.monotonic() - started
-    write_reports(outdir, root, findings, score, gate_ok, notes,
+    report_findings = findings
+    if args.severity_threshold is not None:
+        min_index = SEV.index(args.severity_threshold)
+        report_findings = [f for f in findings if SEV.index(f.severity) >= min_index]
+    write_reports(outdir, root, report_findings, score, gate_ok, notes,
                   history=previous_same[-9:] + [dict(entry, current=True)], delta=delta,
                   elapsed=elapsed, scan_complete=scan_complete,
                   suppressed_findings=suppressed_findings, coverage=coverage_data,
                   baseline_findings=baseline_findings, finding_changes=finding_changes,
-                  provenance=provenance, fingerprints=fingerprint_map)
+                  provenance=provenance, fingerprints=fingerprint_map, formats=formats)
     print(f"Оценка {score}/100, high+critical={high}, gate={'OK' if gate_ok else 'FAILED'}; "
           f"отчёты: {args.out}/")
     if not scan_complete:

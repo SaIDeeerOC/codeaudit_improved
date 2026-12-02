@@ -1,4 +1,6 @@
+import csv
 import html
+import io
 import json
 from collections import Counter
 from dataclasses import dataclass
@@ -6,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from pathlib import PureWindowsPath
 from urllib.parse import quote
+from xml.sax.saxutils import escape as xml_escape
 
 from .core import Finding, SEV, WEIGHT, atomic_write_text
 from .fingerprints import fingerprinted_findings
@@ -186,6 +189,37 @@ def _write_json_report(outdir, report, summary):
     atomic_write_text(outdir / "report.json", json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _write_csv_report(outdir, report):
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(["severity", "category", "tool", "rule", "file", "line", "message"])
+    for finding in [*report.findings, *report.baseline_findings,
+                    *(item.finding for item in report.suppressed_findings)]:
+        writer.writerow([finding.severity, finding.category, finding.tool, finding.rule,
+                         finding.file, str(finding.line), finding.message])
+    atomic_write_text(outdir / "report.csv", buffer.getvalue())
+
+
+def _write_junit_report(outdir, report):
+    failures = 0
+    cases = []
+    for finding in report.findings:
+        failed = finding.severity in ("high", "critical")
+        if failed:
+            failures += 1
+        body = ""
+        if failed:
+            body = (f'<failure message="{xml_escape(finding.message)}" '
+                    f'type="{xml_escape(finding.rule)}">{xml_escape(finding.message)}</failure>')
+        cases.append(f'  <testcase name="{xml_escape(finding.rule)}" '
+                     f'file="{xml_escape(finding.file)}" line="{finding.line}">{body}</testcase>')
+    xml = ("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+           f"<testsuite name=\"CodeAudit\" tests=\"{len(report.findings)}\" "
+           f"failures=\"{failures}\" errors=\"0\">\n"
+           + "\n".join(cases) + "\n</testsuite>\n")
+    atomic_write_text(outdir / "report.junit.xml", xml)
+
+
 def _append_markdown_history(markdown, history, delta):
     if not history:
         return
@@ -212,6 +246,51 @@ def _history_count(value):
 
 def _history_score(value):
     return value if type(value) is int and 0 <= value <= 100 else "?"
+
+
+def _score_chart_svg(report):
+    history = [entry for entry in (report.history or []) if isinstance(entry, dict)]
+    points = [(entry.get("date", ""), entry.get("score")) for entry in history
+              if type(entry.get("score")) is int and 0 <= entry.get("score") <= 100]
+    if len(points) < 2:
+        return ""
+    width, height, padding = 720, 260, 45
+    dates = [point[0] for point in points]
+    scores = [point[1] for point in points]
+    x_step = (width - 2 * padding) / (len(points) - 1) if len(points) > 1 else 0
+    y_top = padding
+    y_bottom = height - padding
+    path = []
+    for index, score in enumerate(scores):
+        x = padding + index * x_step
+        y = y_bottom - (score / 100) * (y_bottom - y_top)
+        path.append(f"{'L' if index else 'M'}{x:.1f},{y:.1f}")
+    min_score, max_score = min(scores), max(scores)
+    y_range = max(max_score - min_score, 10)
+    labels_y = [min_score, (min_score + max_score) / 2, max_score]
+    grid = ""
+    for label in labels_y:
+        y = y_bottom - ((label - min_score) / y_range) * (y_bottom - y_top)
+        grid += f"<line x1=\"{padding}\" y1=\"{y:.1f}\" x2=\"{width - padding}\" y2=\"{y:.1f}\" "
+        grid += f"stroke=\"#bbb\" stroke-dasharray=\"2,2\"/><text x=\"{padding - 5}\" y=\"{y + 4:.1f}\" "
+        grid += f"font-size=\"10\" fill=\"#666\" text-anchor=\"end\">{label:.0f}</text>"
+    circles = "".join(
+        f"<circle cx=\"{padding + index * x_step:.1f}\" cy=\"{y_bottom - (score / 100) * (y_bottom - y_top):.1f}\" "
+        f"r=\"3\" fill=\"#2f6f9f\" title=\"{html.escape(dates[index])}: {score}\"/>"
+        for index, score in enumerate(scores))
+    x_labels = "".join(
+        f"<text x=\"{padding + index * x_step:.1f}\" y=\"{height - padding + 16}\" "
+        f"font-size=\"10\" fill=\"#666\" text-anchor=\"middle\">{html.escape(dates[index])}</text>"
+        for index in range(len(dates)))
+    return (f"<h2>Динамика оценки</h2>"
+            f"<svg width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" "
+            f"role=\"img\" aria-label=\"Динамика оценки\">"
+            f"<rect x=\"0\" y=\"0\" width=\"{width}\" height=\"{height}\" fill=\"var(--bg)\"/>{grid}"
+            f"<polyline points=\"{' '.join(path)}\" fill=\"none\" stroke=\"#2f6f9f\" stroke-width=\"2\"/>"
+            f"{circles}{x_labels}"
+            f"<text x=\"{width/2}\" y=\"{height - 6}\" font-size=\"12\" fill=\"#666\" text-anchor=\"middle\">Дата</text>"
+            f"<text x=\"{padding/2}\" y=\"{height/2}\" font-size=\"12\" fill=\"#666\" text-anchor=\"middle\" "
+            f"transform=\"rotate(-90 {padding/2},{height/2})\">Оценка</text></svg>")
 
 
 def _append_markdown_findings(markdown, findings):
@@ -326,7 +405,7 @@ def _html_finding_row(finding, suppressed, reason, expires, color, baseline=Fals
     searchable = " ".join((finding.severity, finding.category, finding.tool, finding.rule,
                            location, finding.message, remediation, reason))
     row_status = "suppressed" if suppressed else "baseline" if baseline else "active"
-    return (f"<tr data-status=\"{row_status}\" "
+    return (f"<tr data-status=\"{row_status}\" data-file=\"{html.escape(finding.file)}\" "
             f"data-severity=\"{html.escape(finding.severity)}\" "
             f"data-category=\"{html.escape(finding.category)}\" "
             f"data-search=\"{html.escape(searchable)}\">"
@@ -394,39 +473,68 @@ def _html_filters(report):
 def _html_table(report):
     color = {"critical": "#b00020", "high": "#d84315", "medium": "#f9a825",
              "low": "#558b2f", "info": "#607d8b"}
-    display_rows = [(finding, False, "", "", color, False) for finding in report.findings]
-    display_rows.extend((finding, False, "", "", color, True) for finding in report.baseline_findings)
-    display_rows.extend((item.finding, True, item.reason, item.expires, color, False)
-                        for item in report.suppressed_findings)
-    rows = "".join(_html_finding_row(*row) for row in display_rows)
+    groups = {}
+
+    def add(finding, suppressed, reason, expires, baseline):
+        key = finding.file or "(без файла)"
+        groups.setdefault(key, []).append((finding, suppressed, reason, expires, baseline))
+
+    for finding in report.findings:
+        add(finding, False, "", "", False)
+    for finding in report.baseline_findings:
+        add(finding, False, "", "", True)
+    for item in report.suppressed_findings:
+        add(item.finding, True, item.reason, item.expires, False)
+
     titles = ("Sev", "Категория", "Инструмент", "Правило", "Место",
               "Описание", "Что проверить", "Статус / причина")
     headers = "".join(
         f'<th scope="col"><button type="button" data-sort="{index}">'
         f"{title} &#8597;</button></th>"
         for index, title in enumerate(titles))
+    body_rows = []
+    for file_name in sorted(groups):
+        rows = groups[file_name]
+        body_rows.append(
+            f'<tr class="file-header" data-file="{html.escape(file_name)}" '
+            f'onclick="toggleFile(this)">{html.escape(file_name)} '
+            f'<span class="file-count">({len(rows)})</span> <span class="arrow">&#9660;</span></tr>')
+        for finding, suppressed, reason, expires, baseline in rows:
+            body_rows.append(_html_finding_row(finding, suppressed, reason, expires, color, baseline))
     return (f'<table id="findings"><thead><tr>{headers}</tr></thead>'
-            f"<tbody>{rows}</tbody></table>")
+            f"<tbody>{''.join(body_rows)}</tbody></table>")
 
 
-_HTML_SCRIPT = """<script>(()=>{const rows=[...document.querySelectorAll('#findings tbody tr')];
-const body=document.querySelector('#findings tbody');
+_HTML_SCRIPT = """<script>
+function toggleFile(header){const file=header.dataset.file;const collapsed=header.classList.toggle('collapsed');
+header.querySelector('.arrow').textContent=collapsed?'&#9658;':'&#9660;';
+let el=header.nextElementSibling;while(el&&!el.classList.contains('file-header')){if(el.dataset.file===file)el.hidden=collapsed;el=el.nextElementSibling;}}
+(()=>{const rows=[...document.querySelectorAll('#findings tbody tr:not(.file-header)')];
+const headers=[...document.querySelectorAll('#findings tbody tr.file-header')];
 const controls=['search','severity','category','status'].map(id=>document.getElementById(id)).filter(Boolean);
 const update=()=>{const q=(document.getElementById('search').value||'').toLocaleLowerCase();
+let activeFilter=false;controls.forEach(c=>{if(c.id!=='search'&&c.value)activeFilter=true;});
 let visible=0;for(const row of rows){const ok=(!q||row.dataset.search.toLocaleLowerCase().includes(q))&&
 controls.every(c=>c.id==='search'||!c.value||row.dataset[c.id]===c.value);
-row.hidden=!ok;if(ok)visible++;}document.getElementById('result-count').textContent=
-`Показано ${visible} из ${rows.length}`;};
-for(const control of controls)control.addEventListener(
-control.tagName==='SELECT'?'change':'input',update);
+row.hidden=!ok;if(ok)visible++;}
+for(const header of headers){let hasVisible=false;let el=header.nextElementSibling;
+while(el&&!el.classList.contains('file-header')){if(!el.hidden){hasVisible=true;break;}el=el.nextElementSibling;}
+if(q||activeFilter){header.hidden=!hasVisible;if(hasVisible)header.classList.remove('collapsed');header.querySelector('.arrow').textContent='&#9660;';}
+else{header.hidden=false;}}
+document.getElementById('result-count').textContent=`\u041f\u043e\u043a\u0430\u0437\u0430\u043d\u043e ${visible} \u0438\u0437 ${rows.length}`;};
+for(const control of controls)control.addEventListener(control.tagName==='SELECT'?'change':'input',update);
 for(const button of document.querySelectorAll('[data-sort]'))button.addEventListener('click',()=>{
 const column=Number(button.dataset.sort),direction=button.dataset.direction==='asc'?-1:1;
 const severityOrder=['critical','high','medium','low','info'];
 rows.sort((a,b)=>{const x=a.cells[column].textContent.trim(),y=b.cells[column].textContent.trim();
 if(column===0)return (severityOrder.indexOf(x)-severityOrder.indexOf(y))*direction;
 return x.localeCompare(y,undefined,{numeric:true,sensitivity:'base'})*direction;});
-button.dataset.direction=direction===1?'asc':'desc';for(const row of rows)body.appendChild(row);update();});
-update();})();</script>"""
+button.dataset.direction=direction===1?'asc':'desc';
+const tbody=document.querySelector('#findings tbody');
+for(const row of rows)tbody.appendChild(row);
+update();});
+update();})();
+</script>"""
 
 
 def _write_html_report(report):
@@ -434,29 +542,49 @@ def _write_html_report(report):
                   "".join(f"<li>{html.escape(str(note))}</li>" for note in report.notes) +
                   "</ul>") if report.notes else ""
     history_html = _history_html(report)
+    chart_html = _score_chart_svg(report)
     coverage_html = _coverage_html(report.coverage)
     changes_html = _changes_html(report.finding_changes)
     provenance_html = _provenance_html(report.provenance)
     severity_summary = ", ".join(
         f"{key}: {value}" for key, value in report.severities.items())
+    theme_toggle = ('<button id="theme-toggle" type="button" style="float:right;margin-bottom:0.5em;'
+                    'padding:0.4em 0.8em;cursor:pointer">Тёмная тема</button>')
     return "".join((
         f"<!doctype html><meta charset=utf-8><title>Audit</title>"
-        f"<style>body{{font:14px sans-serif;margin:2em;color:#202b36}}"
+        f"<style>"
+        f":root{{--bg:#ffffff;--fg:#202b36;--muted:#666;--border:#ccc;"
+        f"--head-bg:#eef4f8;--row-bg:#ffffff;--accent:#2f6f9f}}"
+        f".dark{{--bg:#1e1e1e;--fg:#e8e8e8;--muted:#aaa;--border:#444;"
+        f"--head-bg:#2a2a2a;--row-bg:#252525}}"
+        f"body{{font:14px sans-serif;margin:2em;color:var(--fg);background:var(--bg)}}"
         f"table{{border-collapse:collapse;width:100%;margin-top:1em}}"
-        f"td,th{{border:1px solid #ccc;padding:6px 8px;text-align:left;vertical-align:top}}"
-        f"th{{position:sticky;top:0;background:#eef4f8}}"
+        f"td,th{{border:1px solid var(--border);padding:6px 8px;text-align:left;vertical-align:top;"
+        f"background:var(--row-bg)}}"
+        f"th{{position:sticky;top:0;background:var(--head-bg)}}"
         f".filters{{display:flex;gap:.6em;flex-wrap:wrap;margin:1em 0}}"
         f".filters input,.filters select{{padding:.5em;max-width:22em}}"
         f"th button{{font:inherit;font-weight:bold;border:0;background:transparent;cursor:pointer;padding:0}}"
-        f"tr[hidden]{{display:none}}</style>"
+        f"tr[hidden],.file-header[hidden]{{display:none}}"
+        f".file-header{{cursor:pointer;background:var(--head-bg);font-weight:bold}}"
+        f".file-header .arrow{{margin-left:.4em}}</style>"
+        f"{theme_toggle}"
         f"<h1>{html.escape(report.root.name)}: {report.score}/100 - gate "
         f"{'OK' if report.gate_ok else 'FAILED'}</h1>"
         f"<p>{severity_summary}</p>"
         f"<p>Сканирование {'полное' if report.scan_complete else 'неполное'}; "
         f"baseline: {len(report.baseline_findings)}; "
         f"исключено с причиной и сроком: {len(report.suppressed_findings)}</p>"
-        f"{notes_html}{provenance_html}{history_html}{changes_html}{coverage_html}"
-        f"{_html_filters(report)}{_html_table(report)}{_HTML_SCRIPT}"))
+        f"{notes_html}{provenance_html}{history_html}{chart_html}{changes_html}{coverage_html}"
+        f"{_html_filters(report)}{_html_table(report)}{_HTML_SCRIPT}"
+        f"<script>(()=>{{const btn=document.getElementById('theme-toggle');"
+        f"const dark=localStorage.getItem('codeaudit-theme')==='dark'||"
+        f"(!localStorage.getItem('codeaudit-theme')&&window.matchMedia('(prefers-color-scheme: dark)').matches);"
+        f"if(dark)document.documentElement.classList.add('dark');"
+        f"btn.textContent=dark?'Светлая тема':'Тёмная тема';"
+        f"btn.addEventListener('click',()=>{{const isDark=document.documentElement.classList.toggle('dark');"
+        f"localStorage.setItem('codeaudit-theme',isDark?'dark':'light');"
+        f"btn.textContent=isDark?'Светлая тема':'Тёмная тема';}});}})();</script>"))
 
 
 def _changes_html(changes):
@@ -508,7 +636,8 @@ def _coverage_html(coverage):
 
 def write_reports(outdir, root, findings, score, gate_ok, notes, history=None, delta=None,
                   elapsed=None, scan_complete=True, suppressed_findings=None, coverage=None,
-                  baseline_findings=None, finding_changes=None, provenance=None, fingerprints=None):
+                  baseline_findings=None, finding_changes=None, provenance=None, fingerprints=None,
+                  formats=None):
     outdir.mkdir(parents=True, exist_ok=True)
     suppressed_findings = suppressed_findings or []
     baseline_findings = baseline_findings or []
@@ -533,7 +662,19 @@ def write_reports(outdir, root, findings, score, gate_ok, notes, history=None, d
     report = _ReportData(root, findings, baseline_findings, suppressed_findings, score, gate_ok, notes,
                          history, delta, elapsed, scan_complete, coverage,
                          finding_changes, provenance, fingerprints, severities, categories)
-    _write_json_report(outdir, report, summary)
-    _write_markdown_report(outdir, report)
-    atomic_write_text(outdir / "report.html", _write_html_report(report))
-    atomic_write_text(outdir / "report.sarif", json.dumps(_sarif_document(report), ensure_ascii=False, indent=2))
+    if formats is None:
+        formats = {"json", "md", "html", "sarif"}
+    elif "all" in formats:
+        formats = {"json", "md", "html", "sarif", "csv", "junit"}
+    if "json" in formats:
+        _write_json_report(outdir, report, summary)
+    if "md" in formats:
+        _write_markdown_report(outdir, report)
+    if "html" in formats:
+        atomic_write_text(outdir / "report.html", _write_html_report(report))
+    if "sarif" in formats:
+        atomic_write_text(outdir / "report.sarif", json.dumps(_sarif_document(report), ensure_ascii=False, indent=2))
+    if "csv" in formats:
+        _write_csv_report(outdir, report)
+    if "junit" in formats:
+        _write_junit_report(outdir, report)

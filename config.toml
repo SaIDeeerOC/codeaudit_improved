@@ -19,3 +19,13 @@ semgrep_config = "semgrep-rules"    # локальные правила (кат�
 required = []                       # необязательные внешние анализаторы, отсутствие которых проваливает gate
 
 [tools.versions]                    # ожидаемые диапазоны; несовпадение блокирует gate
+
+[scanning.rules]                    # группы правил сканирования (включить/выключить)
+new_secrets = true                  # новые типы секретов: Azure, Mailgun, Twilio, Heroku, Artifactory, npm, RubyGems
+go_rules = true                     # уязвимости Go: десериализация Gob, SSRF, инъекция команд
+rust_rules = true                   # уязвимости Rust: unsafe, инъекция команд, нестойкий генератор
+ruby_rules = true                   # уязвимости Ruby: Marshal.load, инъекция команд, srand
+csharp_rules = true                 # уязвимости C#: BinaryFormatter, инъекция команд Process.Start, SSRF
+style_magic_numbers = false         # стиль: волшебные числа (вкл. осторожно, возможны ложные срабатывания)
+style_commented_code = false        # стиль: закомментированный код
+style_dead_code = false             # стиль: недостижимый код после return/raise/break/continue

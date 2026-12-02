@@ -20,9 +20,22 @@ SECRET_RE = [
     ("hardcoded-credential", re.compile(
         r"""(?i)[a-z0-9_]*(?:password|passwd|secret|api[_-]?key|token)[a-z0-9_]*\s*[:=]\s*['"][^'"\s]{8,}['"]"""),
      "high", "Похоже на пароль/токен, заданный прямо в коде"),
+    ("azure-connection-string", re.compile(
+        r"DefaultEndpointsProtocol=https;AccountName=[^;]+;AccountKey=[^;]+;"), "critical",
+     "Строка подключения Azure (хранилище)"),
+    ("mailgun-api-key", re.compile(r"\bkey-[0-9a-zA-Z]{32}\b"), "critical", "Ключ API Mailgun"),
+    ("twilio-auth-token", re.compile(r"(?i)twilio.{0,30}['\"]?[A-Fa-f0-9]{32}['\"]?"), "critical",
+     "Токен аутентификации Twilio"),
+    ("heroku-api-key", re.compile(
+        r"(?i)heroku.{0,30}['\"]?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}['\"]?"),
+     "critical", "Ключ API Heroku"),
+    ("artifactory-token", re.compile(r"\bAKC[a-zA-Z0-9+/=]{20,}\b"), "critical", "Токен Artifactory"),
+    ("npm-token", re.compile(r"\bnpm_[a-zA-Z0-9]{36,}\b"), "critical", "Токен npm"),
+    ("rubygems-api-key", re.compile(r"(?i)rubygems.{0,30}['\"]?[a-fA-F0-9]{32}['\"]?"), "critical",
+     "Ключ API RubyGems"),
 ]
 
-SRC_SUFFIXES = {".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".c", ".h", ".cpp", ".cs", ".go", ".php", ".rb", ".sh"}
+SRC_SUFFIXES = {".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".c", ".h", ".cpp", ".cs", ".go", ".php", ".rb", ".rs", ".sh"}
 JS_SUFFIXES = {".js", ".ts", ".jsx", ".tsx"}
 PATTERN_RULES = [(i, s, re.compile(r), sev, m) for i, s, r, sev, m in [
     ("js-eval", JS_SUFFIXES, r"\beval\s*\(|new\s+Function\s*\(", "high", "eval/Function: выполнение произвольного кода"),
@@ -34,6 +47,27 @@ PATTERN_RULES = [(i, s, re.compile(r), sev, m) for i, s, r, sev, m in [
     ("php-sqli", {".php"}, r"(?:mysql_query|mysqli_query|->query)\s*\([^)]*\$_(?:GET|POST|REQUEST)", "high", "SQL-инъекция: пользовательский ввод в запросе"),
     ("java-exec", {".java"}, r"Runtime\.getRuntime\(\)\.exec", "medium", "Runtime.exec: риск инъекции команд"),
     ("java-weak-hash", {".java"}, r'MessageDigest\.getInstance\(\s*"(?:MD5|SHA-?1)"', "medium", "Слабый хеш-алгоритм"),
+    ("go-deserialization", {".go"}, r"\bgob\.NewDecoder\s*\(", "medium", "Десериализация Gob (Go) из недоверенного источника"),
+    ("go-ssrf", {".go"}, r"\bhttp\.Get\s*\([^)]*(?:\+|fmt\.Sprint|os\.Getenv)", "high",
+     "SSRF: URL собирается динамически в http.Get (Go)"),
+    ("go-cmd-injection", {".go"}, r"\bexec\.Command\s*\([^)]*(?:\+|fmt\.Sprint)", "high",
+     "Инъекция команд: аргументы exec.Command собираются динамически (Go)"),
+    ("rust-unsafe", {".rs"}, r"\bunsafe\b", "medium", "Блок unsafe в Rust — отключены проверки безопасности компилятора"),
+    ("rust-cmd-injection", {".rs"}, r"\bstd::process::Command\b.*(?:\.arg\s*\([^)]*\+|format!)", "high",
+     "Инъекция команд в Rust: динамические аргументы Command"),
+    ("rust-insecure-random", {".rs"}, r"\bthread_rng\s*\(", "medium",
+     "thread_rng не криптографически стойкий генератор (Rust)"),
+    ("ruby-marshal", {".rb"}, r"\bMarshal\.load\s*\(", "medium",
+     "Marshal.load небезопасен для недоверенных данных (Ruby)"),
+    ("ruby-cmd-injection", {".rb"}, r"\b(?:system|exec|`)\s*\([^)]*(?:\+|\#\{)", "high",
+     "Инъекция команд в Ruby: динамическая строка в system/exec"),
+    ("ruby-insecure-random", {".rb"}, r"\bsrand\s*\(", "medium", "srand с фиксированным_seed — предсказуемые случайные числа (Ruby)"),
+    ("csharp-binaryformatter", {".cs"}, r"\bBinaryFormatter\b", "medium",
+     "BinaryFormatter небезопасен для десериализации (C#)"),
+    ("csharp-cmd-injection", {".cs"}, r"\bProcess\.Start\s*\([^)]*(?:\+|\$)", "high",
+     "Инъекция команд в C#: Process.Start с динамической строкой"),
+    ("csharp-ssrf", {".cs"}, r"\bnew\s+(?:WebClient|HttpClient)\s*\(", "medium",
+     "SSRF: WebClient/HttpClient с динамическим URL (C#)"),
     ("sh-curl-pipe", {".sh"}, r"curl[^|\n]*\|\s*(?:ba)?sh", "high", "Выполнение скрипта из сети без проверки"),
     ("chmod-777", None, r"chmod\s+(?:-R\s+)?777", "medium", "Права 777 на файлы"),
 ]]
@@ -316,7 +350,7 @@ def builtin_patterns(root, cfg, skip=None, coverage=None):
 
 
 def builtin_style(root, cfg, skip=None, coverage=None):
-    style, out = cfg["style"], []
+    style, out, rules = cfg["style"], [], cfg.get("scanning", {}).get("rules", {})
     for path in iter_files(root, cfg, SRC_SUFFIXES, skip=skip, label="builtin-style",
                            coverage=coverage):
         filename = rel(root, path)
@@ -343,6 +377,32 @@ def builtin_style(root, cfg, skip=None, coverage=None):
         if path.suffix == ".py" and {" ", "\t"} <= {line[0] for line in lines if line[:1] in (" ", "\t")}:
             out.append(Finding("style", "builtin", "low", "mixed-indentation",
                                "Смешаны табы и пробелы в отступах", filename, 1))
+        if rules.get("style_magic_numbers"):
+            for index, line in enumerate(lines, 1):
+                code = line.split("#", 1)[0]
+                for match in re.finditer(r"\b(?!0\b|1\b|2\b|10\b|100\b|1000\b)\d{2,}\b", code):
+                    out.append(Finding("style", "builtin", "info", "magic-number",
+                                       f"Волшебное число {match.group(0)}", filename, index))
+                    break
+        if rules.get("style_commented_code"):
+            for index, line in enumerate(lines, 1):
+                if re.match(r"^\s*#\s*(?:def |async def |class |function |import |from |console\.(?:log|error|warn)|print\()", line):
+                    out.append(Finding("style", "builtin", "info", "commented-code",
+                                       "Закомментированный код", filename, index))
+        if rules.get("style_dead_code"):
+            terminator_stack = []
+            for index, line in enumerate(lines, 1):
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                indent = len(line) - len(line.lstrip())
+                while terminator_stack and terminator_stack[-1][0] >= indent:
+                    terminator_stack.pop()
+                if terminator_stack:
+                    out.append(Finding("style", "builtin", "info", "dead-code",
+                                       "Недостижимый код после return/raise/break/continue", filename, index))
+                if re.match(r"^(?:return|raise|break|continue|throw)\b", stripped):
+                    terminator_stack.append((indent, stripped))
     return out
 
 

@@ -17,7 +17,8 @@ from codeaudit.fingerprints import fingerprinted_findings
 from codeaudit.provenance import version_satisfies
 from codeaudit.reports import write_reports
 from codeaudit.scanners import (_checked_output, builtin_patterns, builtin_python,
-                                builtin_secrets, tool_ruff)
+                                builtin_python_lint, builtin_secrets, builtin_style,
+                                scan_text_for_secrets, tool_ruff)
 from codeaudit.suppressions import SuppressedFinding, apply_suppressions, load_suppressions
 from pipeline import (_finding_lifecycle, _finding_records, _progress_text, _quality_gate,
                       _repo_identity, _valid_history_entry, main as run_pipeline)
@@ -681,5 +682,91 @@ class UsabilityTests(unittest.TestCase):
         self.assertIn("&lt;img", report)
 
 
+class NewRulesTests(unittest.TestCase):
+    def test_new_secret_types_are_detected(self):
+        cfg = load_config(None)
+        cases = {
+            "azure-connection-string": (
+                'DefaultEndpointsProtocol=https;AccountName=test;AccountKey=FAKE-TEST-KEY-NOT-REAL;EndpointSuffix=core.windows.net'),
+            "twilio-auth-token": 'TWILIO_AUTH_TOKEN = "00000000000000000000000000000000"',
+            "heroku-api-key": 'HEROKU_API_KEY = "00000000-0000-0000-0000-000000000000"',
+            "artifactory-token": 'AKCTESTTESTTESTTESTTESTTESTTESTTESTTESTTESTEST',
+            "npm-token": 'npm_TESTTESTTESTTESTTESTTESTTESTTESTTESTTESTTEST',
+            "rubygems-api-key": 'RUBYGEMS_API_KEY = "00000000000000000000000000000000"',
+        }
+        for rule, line in cases.items():
+            found = scan_text_for_secrets(line, "x.txt")
+            self.assertTrue(any(finding.rule == rule for finding in found),
+                            f"правило {rule} не обнаружено в: {line}")
+
+    def test_new_secrets_do_not_fire_on_benign_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "safe.py").write_text(
+                'import subprocess\n'
+                'API_URL = "https://example.com"\n'
+                'def run_command(arguments):\n'
+                '    return subprocess.run(arguments, check=True)\n'
+                '# Documentation: avoid dynamic code and unsafe query construction.\n',
+                encoding="utf-8")
+            cfg = load_config(None)
+            self.assertEqual(builtin_secrets(root, cfg), [])
+            self.assertEqual(builtin_patterns(root, cfg), [])
+
+    def test_new_go_rust_ruby_csharp_patterns_detected(self):
+        cfg = load_config(None)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "d_go.go").write_text(
+                'package main\nimport "net/http"\nfunc f(u string) { http.Get("http://example.com/" + u) }\n',
+                encoding="utf-8")
+            (root / "d_rs.rs").write_text('unsafe { }\nlet x = thread_rng();\n', encoding="utf-8")
+            (root / "d_rb.rb").write_text('Marshal.load(data)\n', encoding="utf-8")
+            (root / "d_cs.cs").write_text('var f = new BinaryFormatter();\n', encoding="utf-8")
+            rules = {finding.rule for finding in builtin_patterns(root, cfg)}
+            self.assertIn("go-ssrf", rules)
+            self.assertIn("rust-unsafe", rules)
+            self.assertIn("rust-insecure-random", rules)
+            self.assertIn("ruby-marshal", rules)
+            self.assertIn("csharp-binaryformatter", rules)
+
+    def test_new_style_rules_only_when_enabled(self):
+        cfg = load_config(None)
+        self.assertFalse(cfg["scanning"]["rules"]["style_magic_numbers"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "d.py").write_text(
+                'x = 42 + 7\n'
+                '# def old_function():\n    pass\n'
+                'def f():\n'
+                '    return 1\n'
+                '        y = 2\n',
+                encoding="utf-8")
+            self.assertEqual({f.rule for f in builtin_style(root, cfg)}, set())
+            cfg["scanning"]["rules"]["style_magic_numbers"] = True
+            cfg["scanning"]["rules"]["style_commented_code"] = True
+            cfg["scanning"]["rules"]["style_dead_code"] = True
+            rules = {finding.rule for finding in builtin_style(root, cfg)}
+            self.assertIn("magic-number", rules)
+            self.assertIn("commented-code", rules)
+            self.assertIn("dead-code", rules)
+
+
+class ConfigScanningTests(unittest.TestCase):
+    def test_scanning_rules_section_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.toml"
+            config.write_text(
+                '[scanning.rules]\nnew_secrets = true\ngo_rules = false\nstyle_magic_numbers = "yes"\n',
+                encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "логическим"):
+                load_config(config)
+            config.write_text(
+                '[scanning.rules]\nunknown_rule = true\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "неизвестные параметры"):
+                load_config(config)
+
+
 if __name__ == "__main__":
     unittest.main()
+
