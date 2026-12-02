@@ -272,24 +272,31 @@ def _score_chart_svg(report):
     for label in labels_y:
         y = y_bottom - ((label - min_score) / y_range) * (y_bottom - y_top)
         grid += f"<line x1=\"{padding}\" y1=\"{y:.1f}\" x2=\"{width - padding}\" y2=\"{y:.1f}\" "
-        grid += f"stroke=\"#bbb\" stroke-dasharray=\"2,2\"/><text x=\"{padding - 5}\" y=\"{y + 4:.1f}\" "
-        grid += f"font-size=\"10\" fill=\"#666\" text-anchor=\"end\">{label:.0f}</text>"
+        grid += f"stroke=\"var(--border)\" stroke-dasharray=\"2,2\"/><text x=\"{padding - 5}\" y=\"{y + 4:.1f}\" "
+        grid += f"font-size=\"10\" fill=\"var(--muted)\" text-anchor=\"end\">{label:.0f}</text>"
     circles = "".join(
-        f"<circle cx=\"{padding + index * x_step:.1f}\" cy=\"{y_bottom - (score / 100) * (y_bottom - y_top):.1f}\" "
-        f"r=\"3\" fill=\"#2f6f9f\" title=\"{html.escape(dates[index])}: {score}\"/>"
+        f"<a href=\"#history-{html.escape(dates[index])}\"><circle cx=\"{padding + index * x_step:.1f}\" "
+        f"cy=\"{y_bottom - (score / 100) * (y_bottom - y_top):.1f}\" "
+        f"r=\"4\" fill=\"var(--accent)\" style=\"cursor:pointer;transition:r 0.2s\"><title>"
+        f"{html.escape(dates[index])}: score {score}</title></circle></a>"
         for index, score in enumerate(scores))
     x_labels = "".join(
         f"<text x=\"{padding + index * x_step:.1f}\" y=\"{height - padding + 16}\" "
-        f"font-size=\"10\" fill=\"#666\" text-anchor=\"middle\">{html.escape(dates[index])}</text>"
+        f"font-size=\"10\" fill=\"var(--muted)\" text-anchor=\"middle\">{html.escape(dates[index])}</text>"
         for index in range(len(dates)))
     return (f"<h2>Динамика оценки</h2>"
             f"<svg width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" "
-            f"role=\"img\" aria-label=\"Динамика оценки\">"
+            f"role=\"img\" aria-label=\"Динамика оценки\" style=\"max-width:100%;height:auto\">"
+            f"<style>"
+            f"@keyframes draw{{from{{stroke-dashoffset:1000}}to{{stroke-dashoffset:0}}}}"
+            f"polyline{{stroke-dasharray:1000;stroke-dashoffset:1000;animation:draw 1s ease-out forwards}}"
+            f"circle:hover{{r:6;filter:brightness(1.2)}}"
+            f"</style>"
             f"<rect x=\"0\" y=\"0\" width=\"{width}\" height=\"{height}\" fill=\"var(--bg)\"/>{grid}"
-            f"<polyline points=\"{' '.join(path)}\" fill=\"none\" stroke=\"#2f6f9f\" stroke-width=\"2\"/>"
+            f"<polyline points=\"{' '.join(path)}\" fill=\"none\" stroke=\"var(--accent)\" stroke-width=\"2\"/>"
             f"{circles}{x_labels}"
-            f"<text x=\"{width/2}\" y=\"{height - 6}\" font-size=\"12\" fill=\"#666\" text-anchor=\"middle\">Дата</text>"
-            f"<text x=\"{padding/2}\" y=\"{height/2}\" font-size=\"12\" fill=\"#666\" text-anchor=\"middle\" "
+            f"<text x=\"{width/2}\" y=\"{height - 6}\" font-size=\"12\" fill=\"var(--muted)\" text-anchor=\"middle\">Дата</text>"
+            f"<text x=\"{padding/2}\" y=\"{height/2}\" font-size=\"12\" fill=\"var(--muted)\" text-anchor=\"middle\" "
             f"transform=\"rotate(-90 {padding/2},{height/2})\">Оценка</text></svg>")
 
 
@@ -405,15 +412,21 @@ def _html_finding_row(finding, suppressed, reason, expires, color, baseline=Fals
     searchable = " ".join((finding.severity, finding.category, finding.tool, finding.rule,
                            location, finding.message, remediation, reason))
     row_status = "suppressed" if suppressed else "baseline" if baseline else "active"
+    row_data = [html.escape(finding.severity), html.escape(finding.category), html.escape(finding.tool),
+                html.escape(finding.rule), html.escape(location), html.escape(finding.message),
+                html.escape(remediation), html.escape(status)]
+    cells_html = "".join(f"<td>{cell}</td>" for cell in row_data)
+    row_tsv = "\t".join(row_data)
     return (f"<tr data-status=\"{row_status}\" data-file=\"{html.escape(finding.file)}\" "
             f"data-severity=\"{html.escape(finding.severity)}\" "
             f"data-category=\"{html.escape(finding.category)}\" "
-            f"data-search=\"{html.escape(searchable)}\">"
+            f"data-search=\"{html.escape(searchable)}\" "
+            f"data-row-tsv=\"{html.escape(row_tsv)}\">"
             f"<td style='color:{color[finding.severity]};font-weight:bold'>{html.escape(finding.severity)}</td>"
             f"<td>{html.escape(finding.category)}</td><td>{html.escape(finding.tool)}</td>"
             f"<td>{html.escape(finding.rule)}</td><td>{html.escape(location)}</td>"
             f"<td>{html.escape(finding.message)}</td><td>{html.escape(remediation)}</td>"
-            f"<td>{status}</td></tr>")
+            f"<td>{status} <button type=\"button\" class=\"copy-row\" title=\"Копировать строку\" aria-label=\"Копировать строку\">📋</button></td></tr>")
 
 
 def _history_html(report):
@@ -432,13 +445,15 @@ def _history_html(report):
             + _history_count(severities.get("critical"))
         score = html.escape(str(_history_score(entry.get("score"))))
         suppressed = _history_count(entry.get("suppressed"))
+        date_str = html.escape(str(entry.get('date', '?')))
+        anchor_id = f"history-{date_str}"
         rows.append(
-            f"<tr><td>{html.escape(str(entry.get('date', '?')))}"
+            f"<tr id=\"{anchor_id}\"><td>{date_str}"
             f"{' - текущий' if entry.get('current') else ''}</td><td>{score}</td>"
             f"<td>{high_count}</td><td>{suppressed}</td>"
             f"<td>{'OK' if entry.get('gate') is True else 'FAILED'}</td></tr>")
     return (f"<h2>Динамика проверок</h2>{delta_html}<table>"
-            f"<tr><th>Дата<th>Оценка<th>high+critical<th>Исключено<th>Gate</tr>"
+            f"<tr><th scope=\"col\">Дата<th scope=\"col\">Оценка<th scope=\"col\">high+critical<th scope=\"col\">Исключено<th scope=\"col\">Gate</tr>"
             f"{''.join(rows)}</table>")
 
 
@@ -467,6 +482,7 @@ def _html_filters(report):
         f"{severity_options}</select></label>"
         f"<label>Категория <select id=\"category\"><option value=\"\">Все</option>"
         f"{category_options}</select></label>{status_filter}"
+        "<button id=\"copy-table\" type=\"button\" title=\"Копировать видимые строки (TSV)\">Копировать таблицу</button>"
         "<span id=\"result-count\" aria-live=\"polite\"></span></div>")
 
 
@@ -487,7 +503,7 @@ def _html_table(report):
         add(item.finding, True, item.reason, item.expires, False)
 
     titles = ("Sev", "Категория", "Инструмент", "Правило", "Место",
-              "Описание", "Что проверить", "Статус / причина")
+              "Описание", "Что проверить", "Статус / причина", "")
     headers = "".join(
         f'<th scope="col"><button type="button" data-sort="{index}">'
         f"{title} &#8597;</button></th>"
@@ -509,6 +525,14 @@ _HTML_SCRIPT = """<script>
 function toggleFile(header){const file=header.dataset.file;const collapsed=header.classList.toggle('collapsed');
 header.querySelector('.arrow').textContent=collapsed?'&#9658;':'&#9660;';
 let el=header.nextElementSibling;while(el&&!el.classList.contains('file-header')){if(el.dataset.file===file)el.hidden=collapsed;el=el.nextElementSibling;}}
+function copyText(text){if(navigator.clipboard&&navigator.clipboard.writeText){return navigator.clipboard.writeText(text);}
+const ta=document.createElement('textarea');ta.value=text;document.body.appendChild(ta);ta.select();
+try{document.execCommand('copy');}finally{ta.remove();}}
+function setAriaSort(btn){const dir=btn.dataset.direction;
+document.querySelectorAll('[data-sort]').forEach(b=>b.removeAttribute('aria-sort'));
+if(dir==='asc')btn.setAttribute('aria-sort','ascending');
+else if(dir==='desc')btn.setAttribute('aria-sort','descending');
+}
 (()=>{const rows=[...document.querySelectorAll('#findings tbody tr:not(.file-header)')];
 const headers=[...document.querySelectorAll('#findings tbody tr.file-header')];
 const controls=['search','severity','category','status'].map(id=>document.getElementById(id)).filter(Boolean);
@@ -530,9 +554,39 @@ rows.sort((a,b)=>{const x=a.cells[column].textContent.trim(),y=b.cells[column].t
 if(column===0)return (severityOrder.indexOf(x)-severityOrder.indexOf(y))*direction;
 return x.localeCompare(y,undefined,{numeric:true,sensitivity:'base'})*direction;});
 button.dataset.direction=direction===1?'asc':'desc';
+setAriaSort(button);
 const tbody=document.querySelector('#findings tbody');
 for(const row of rows)tbody.appendChild(row);
 update();});
+document.getElementById('copy-table').addEventListener('click',()=>{
+const visibleRows=rows.filter(r=>!r.hidden);
+const header=['Sev','Категория','Инструмент','Правило','Место','Описание','Что проверить','Статус / причина'].join('\\t');
+const data=visibleRows.map(r=>r.dataset.rowTsv||'').join('\\n');
+copyText(header+'\\n'+data);
+const btn=document.getElementById('copy-table');
+const old=btn.textContent;btn.textContent='Скопировано!';setTimeout(()=>btn.textContent=old,1500);
+});
+document.querySelectorAll('.copy-row').forEach(btn=>btn.addEventListener('click',e=>{
+e.stopPropagation();
+const row=btn.closest('tr');
+copyText(row.dataset.rowTsv||'');
+const old=btn.textContent;btn.textContent='✓';setTimeout(()=>btn.textContent=old,1000);
+}));
+// Keyboard navigation for table rows
+let focusedIndex=-1;
+function focusRow(idx){if(idx<0||idx>=rows.length)return;const row=rows[idx];if(row.hidden)return;
+row.focus();focusedIndex=idx;}
+document.addEventListener('keydown',e=>{
+if(e.target.tagName==='INPUT'||e.target.tagName==='SELECT')return;
+if(e.key==='ArrowDown'){e.preventDefault();focusRow(focusedIndex+1);}
+else if(e.key==='ArrowUp'){e.preventDefault();focusRow(focusedIndex-1);}
+else if(e.key==='Enter'||e.key===' '){const row=rows[focusedIndex];
+if(row&&!row.hidden){const btn=row.querySelector('.copy-row');if(btn)btn.click();}}
+});
+// Make rows focusable
+rows.forEach((row,i)=>{row.tabIndex=0;row.addEventListener('focus',()=>{focusedIndex=i;});});
+// Initialize aria-sort
+document.querySelectorAll('[data-sort]').forEach(setAriaSort);
 update();})();
 </script>"""
 
@@ -554,20 +608,35 @@ def _write_html_report(report):
         f"<!doctype html><meta charset=utf-8><title>Audit</title>"
         f"<style>"
         f":root{{--bg:#ffffff;--fg:#202b36;--muted:#666;--border:#ccc;"
-        f"--head-bg:#eef4f8;--row-bg:#ffffff;--accent:#2f6f9f}}"
+        f"--head-bg:#eef4f8;--row-bg:#ffffff;--accent:#2f6f9f;--hover-bg:#e8f0fe}}"
         f".dark{{--bg:#1e1e1e;--fg:#e8e8e8;--muted:#aaa;--border:#444;"
-        f"--head-bg:#2a2a2a;--row-bg:#252525}}"
+        f"--head-bg:#2a2a2a;--row-bg:#252525;--hover-bg:#3a3a3a}}"
         f"body{{font:14px sans-serif;margin:2em;color:var(--fg);background:var(--bg)}}"
         f"table{{border-collapse:collapse;width:100%;margin-top:1em}}"
         f"td,th{{border:1px solid var(--border);padding:6px 8px;text-align:left;vertical-align:top;"
         f"background:var(--row-bg)}}"
-        f"th{{position:sticky;top:0;background:var(--head-bg)}}"
-        f".filters{{display:flex;gap:.6em;flex-wrap:wrap;margin:1em 0}}"
+        f"th{{position:sticky;top:0;background:var(--head-bg);z-index:3}}"
+        f".file-header{{position:sticky;top:2.5em;background:var(--head-bg);font-weight:bold;z-index:2}}"
+        f".filters{{display:flex;gap:.6em;flex-wrap:wrap;margin:1em 0;align-items:center}}"
         f".filters input,.filters select{{padding:.5em;max-width:22em}}"
         f"th button{{font:inherit;font-weight:bold;border:0;background:transparent;cursor:pointer;padding:0}}"
         f"tr[hidden],.file-header[hidden]{{display:none}}"
-        f".file-header{{cursor:pointer;background:var(--head-bg);font-weight:bold}}"
-        f".file-header .arrow{{margin-left:.4em}}</style>"
+        f".file-header{{cursor:pointer}}"
+        f".file-header .arrow{{margin-left:.4em}}"
+        f"tbody tr:not(.file-header):hover{{background:var(--hover-bg)}}"
+        f"tbody tr:focus{{outline:2px solid var(--accent);outline-offset:-2px;background:var(--hover-bg)}}"
+        f".copy-row{{font-size:0.9em;padding:0 0.3em;cursor:pointer;border:1px solid var(--border);background:var(--row-bg);border-radius:3px}}"
+        f".copy-row:hover{{background:var(--hover-bg)}}"
+        f"#copy-table{{padding:0.5em 0.8em;cursor:pointer;border:1px solid var(--border);background:var(--head-bg);border-radius:3px}}"
+        f"@media print{{"
+        f".filters,#theme-toggle,th button,.copy-row{{display:none}}"
+        f"tbody tr:not(.file-header){{background:transparent !important}}"
+        f"th,.file-header{{position:static}}"
+        f"table{{page-break-inside:auto}}"
+        f"tr{{page-break-inside:avoid;page-break-after:auto}}"
+        f"}}"
+        f":focus-visible{{outline:2px solid var(--accent);outline-offset:2px}}"
+        f"</style>"
         f"{theme_toggle}"
         f"<h1>{html.escape(report.root.name)}: {report.score}/100 - gate "
         f"{'OK' if report.gate_ok else 'FAILED'}</h1>"
