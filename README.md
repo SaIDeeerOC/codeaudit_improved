@@ -155,6 +155,7 @@ python3 pipeline.py /путь/к/репо --out report --baseline report/baselin
 python3 pipeline.py --show-baseline report/baseline.json
 python3 tools/test_python_matrix.py --python C:\Python311\python.exe --python C:\Python314\python.exe
 docker build -t codeaudit . && docker run --rm -v $PWD:/repo -v $PWD/report:/report codeaudit
+docker build --build-arg INSTALL_ANALYZERS=true -t codeaudit . && docker run --rm -v $PWD:/repo -v $PWD/report:/report codeaudit
 cp pre-push-hook.sh .git/hooks/pre-push && chmod +x .git/hooks/pre-push   # проверка перед push
 python3 pipeline.py /путь/к/репо --out report --format csv,junit          # только CSV и JUnit
 python3 pipeline.py /путь/к/репо --out report --severity-threshold high   # в отчёте только high/critical
