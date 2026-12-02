@@ -415,18 +415,16 @@ def _html_finding_row(finding, suppressed, reason, expires, color, baseline=Fals
     row_data = [html.escape(finding.severity), html.escape(finding.category), html.escape(finding.tool),
                 html.escape(finding.rule), html.escape(location), html.escape(finding.message),
                 html.escape(remediation), html.escape(status)]
-    cells_html = "".join(f"<td>{cell}</td>" for cell in row_data)
+    cells_html = "".join(f"<td data-col=\"{i}\">{cell}</td>" for i, cell in enumerate(row_data))
     row_tsv = "\t".join(row_data)
     return (f"<tr data-status=\"{row_status}\" data-file=\"{html.escape(finding.file)}\" "
             f"data-severity=\"{html.escape(finding.severity)}\" "
             f"data-category=\"{html.escape(finding.category)}\" "
             f"data-search=\"{html.escape(searchable)}\" "
             f"data-row-tsv=\"{html.escape(row_tsv)}\">"
-            f"<td style='color:{color[finding.severity]};font-weight:bold'>{html.escape(finding.severity)}</td>"
-            f"<td>{html.escape(finding.category)}</td><td>{html.escape(finding.tool)}</td>"
-            f"<td>{html.escape(finding.rule)}</td><td>{html.escape(location)}</td>"
-            f"<td>{html.escape(finding.message)}</td><td>{html.escape(remediation)}</td>"
-            f"<td>{status} <button type=\"button\" class=\"copy-row\" title=\"Копировать строку\" aria-label=\"Копировать строку\">📋</button></td></tr>")
+            f"<td style='color:{color[finding.severity]};font-weight:bold' data-col=\"0\">{html.escape(finding.severity)}</td>"
+            f"{cells_html}"
+            f"<td data-col=\"8\"><button type=\"button\" class=\"copy-row\" title=\"Копировать строку\" aria-label=\"Копировать строку\">📋</button></td></tr>")
 
 
 def _history_html(report):
@@ -474,6 +472,13 @@ def _html_filters(report):
     severity_options = "".join(
         f"<option value=\"{html.escape(severity)}\">{html.escape(severity)}</option>"
         for severity in SEV)
+    
+    # Column toggle options
+    col_titles = ["Категория", "Инструмент", "Правило", "Место", "Описание", "Что проверить", "Статус / причина"]
+    col_options = "".join(
+        f"<label><input type=\"checkbox\" data-col=\"{i+1}\" checked> {html.escape(title)}</label>"
+        for i, title in enumerate(col_titles))
+    
     return (
         "<div class=\"filters\">"
         "<label>Поиск <input id=\"search\" type=\"search\" "
@@ -483,7 +488,13 @@ def _html_filters(report):
         f"<label>Категория <select id=\"category\"><option value=\"\">Все</option>"
         f"{category_options}</select></label>{status_filter}"
         "<button id=\"copy-table\" type=\"button\" title=\"Копировать видимые строки (TSV)\">Копировать таблицу</button>"
-        "<span id=\"result-count\" aria-live=\"polite\"></span></div>")
+        "<button id=\"export-csv\" type=\"button\" title=\"Экспорт видимых строк (CSV)\">CSV</button>"
+        "<button id=\"export-json\" type=\"button\" title=\"Экспорт видимых строк (JSON)\">JSON</button>"
+        "<span id=\"result-count\" aria-live=\"polite\"></span></div>"
+        f"<details class=\"col-toggle\" id=\"col-toggle\">"
+        f"<summary>Колонки <span id=\"col-count\">(8/8)</span></summary>"
+        f"<div class=\"col-options\">{col_options}</div>"
+        f"</details>")
 
 
 def _html_table(report):
@@ -505,7 +516,7 @@ def _html_table(report):
     titles = ("Sev", "Категория", "Инструмент", "Правило", "Место",
               "Описание", "Что проверить", "Статус / причина", "")
     headers = "".join(
-        f'<th scope="col"><button type="button" data-sort="{index}">'
+        f'<th scope="col" data-col="{index}"><button type="button" data-sort="{index}">'
         f"{title} &#8597;</button></th>"
         for index, title in enumerate(titles))
     body_rows = []
@@ -533,6 +544,7 @@ document.querySelectorAll('[data-sort]').forEach(b=>b.removeAttribute('aria-sort
 if(dir==='asc')btn.setAttribute('aria-sort','ascending');
 else if(dir==='desc')btn.setAttribute('aria-sort','descending');
 }
+function showToast(btn, msg){const old=btn.textContent;btn.textContent=msg;setTimeout(()=>btn.textContent=old,1500);}
 (()=>{const rows=[...document.querySelectorAll('#findings tbody tr:not(.file-header)')];
 const headers=[...document.querySelectorAll('#findings tbody tr.file-header')];
 const controls=['search','severity','category','status'].map(id=>document.getElementById(id)).filter(Boolean);
@@ -563,15 +575,78 @@ const visibleRows=rows.filter(r=>!r.hidden);
 const header=['Sev','Категория','Инструмент','Правило','Место','Описание','Что проверить','Статус / причина'].join('\\t');
 const data=visibleRows.map(r=>r.dataset.rowTsv||'').join('\\n');
 copyText(header+'\\n'+data);
-const btn=document.getElementById('copy-table');
-const old=btn.textContent;btn.textContent='Скопировано!';setTimeout(()=>btn.textContent=old,1500);
+showToast(document.getElementById('copy-table'), 'Скопировано!');
 });
 document.querySelectorAll('.copy-row').forEach(btn=>btn.addEventListener('click',e=>{
 e.stopPropagation();
 const row=btn.closest('tr');
 copyText(row.dataset.rowTsv||'');
-const old=btn.textContent;btn.textContent='✓';setTimeout(()=>btn.textContent=old,1000);
+showToast(btn, '✓');
 }));
+// Severity cards click -> filter
+document.querySelectorAll('.sev-card').forEach(card=>{
+card.addEventListener('click',()=>{
+const sev=card.dataset.severity;
+const sel=document.getElementById('severity');
+if(sel){sel.value=sev;sel.dispatchEvent(new Event('change'));}
+});
+card.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')card.click();});
+});
+// Column toggle with localStorage
+const COL_STORAGE='codeaudit-cols';
+const DEFAULT_COLS=[1,2,3,4,5,6,7];
+function loadCols(){try{const v=JSON.parse(localStorage.getItem(COL_STORAGE));return Array.isArray(v)?v:DEFAULT_COLS;}catch{return DEFAULT_COLS;}}
+function saveCols(cols){localStorage.setItem(COL_STORAGE,JSON.stringify(cols));}
+function applyCols(cols){
+document.querySelectorAll('th[data-col],td[data-col]').forEach(el=>{
+const col=Number(el.dataset.col);
+if(col===0||col===8)return; // Sev and copy btn column always visible
+el.hidden=!cols.includes(col);
+});
+const checkboxes=document.querySelectorAll('#col-toggle input[data-col]');
+checkboxes.forEach(cb=>{cb.checked=cols.includes(Number(cb.dataset.col));});
+updateColCount(cols);
+}
+function updateColCount(cols){const el=document.getElementById('col-count');if(el)el.textContent=`(${cols.length+1}/8)`;} // +1 for Sev
+// Initialize column toggle
+const savedCols=loadCols();
+applyCols(savedCols);
+document.querySelectorAll('#col-toggle input[data-col]').forEach(cb=>{
+cb.addEventListener('change',()=>{
+const col=Number(cb.dataset.col);
+let cols=loadCols();
+if(cb.checked){if(!cols.includes(col))cols.push(col);}
+else{cols=cols.filter(c=>c!==col);}
+cols.sort((a,b)=>a-b);
+saveCols(cols);
+applyCols(cols);
+});
+});
+// Export CSV
+document.getElementById('export-csv').addEventListener('click',()=>{
+const visibleRows=rows.filter(r=>!r.hidden);
+if(!visibleRows.length){alert('Нет видимых строк для экспорта');return;}
+const header=['Sev','Категория','Инструмент','Правило','Место','Описание','Что проверить','Статус / причина'];
+const data=visibleRows.map(r=>r.dataset.rowTsv||'');
+const csv=header.join('\\t')+'\\n'+data.join('\\n');
+copyText(csv);
+showToast(document.getElementById('export-csv'), 'CSV скопирован!');
+});
+// Export JSON
+document.getElementById('export-json').addEventListener('click',()=>{
+const visibleRows=rows.filter(r=>!r.hidden);
+if(!visibleRows.length){alert('Нет видимых строк для экспорта');return;}
+const keys=['severity','category','tool','rule','location','message','remediation','status'];
+const data=visibleRows.map(r=>{
+const vals=(r.dataset.rowTsv||'').split('\\t');
+const obj={};
+keys.forEach((k,i)=>{obj[k]=vals[i]||'';});
+return obj;
+});
+const json=JSON.stringify(data,null,2);
+copyText(json);
+showToast(document.getElementById('export-json'), 'JSON скопирован!');
+});
 // Keyboard navigation for table rows
 let focusedIndex=-1;
 function focusRow(idx){if(idx<0||idx>=rows.length)return;const row=rows[idx];if(row.hidden)return;
@@ -602,8 +677,25 @@ def _write_html_report(report):
     provenance_html = _provenance_html(report.provenance)
     severity_summary = ", ".join(
         f"{key}: {value}" for key, value in report.severities.items())
+    severity_cards_html = _severity_cards_html(report)
     theme_toggle = ('<button id="theme-toggle" type="button" style="float:right;margin-bottom:0.5em;'
                     'padding:0.4em 0.8em;cursor:pointer">Тёмная тема</button>')
+    
+    # Wrap sections in <details>
+    def wrap_details(content, summary_text, open_by_default=False):
+        if not content:
+            return ""
+        open_attr = " open" if open_by_default else ""
+        return f"<details{open_attr}><summary>{summary_text}</summary>{content}</details>"
+    
+    history_html = wrap_details(history_html, "Динамика проверок")
+    provenance_html = wrap_details(provenance_html, "Воспроизводимость")
+    coverage_html = wrap_details(coverage_html, "Охват сканирования")
+    changes_html = wrap_details(changes_html, "Изменения находок между запусками")
+    # Chart stays open by default
+    if chart_html:
+        chart_html = wrap_details(chart_html, "Динамика оценки", open_by_default=True)
+
     return "".join((
         f"<!doctype html><meta charset=utf-8><title>Audit</title>"
         f"<style>"
@@ -628,12 +720,33 @@ def _write_html_report(report):
         f".copy-row{{font-size:0.9em;padding:0 0.3em;cursor:pointer;border:1px solid var(--border);background:var(--row-bg);border-radius:3px}}"
         f".copy-row:hover{{background:var(--hover-bg)}}"
         f"#copy-table{{padding:0.5em 0.8em;cursor:pointer;border:1px solid var(--border);background:var(--head-bg);border-radius:3px}}"
+        f".sev-cards{{display:flex;gap:.5em;flex-wrap:wrap;margin:1em 0}}"
+        f".sev-card{{flex:1;min-width:70px;padding:.8em;background:var(--row-bg);border:1px solid var(--border);border-radius:4px;text-align:center;cursor:pointer;transition:transform .1s,box-shadow .1s}}"
+        f".sev-card:hover{{transform:translateY(-2px);box-shadow:0 4px 8px rgba(0,0,0,.1)}}"
+        f".sev-card:focus{{outline:2px solid var(--accent);outline-offset:2px}}"
+        f".sev-count{{display:block;font-size:1.8em;font-weight:bold;color:var(--fg)}}"
+        f".sev-label{{font-size:.8em;color:var(--muted);text-transform:capitalize}}"
+        f"@media (max-width:600px){{.sev-card{{min-width:calc(50% - .25em)}}}}"
+        f".col-toggle{{border:1px solid var(--border);border-radius:4px;background:var(--row-bg);margin:.5em 0}}"
+        f".col-toggle summary{{padding:.5em 1em;cursor:pointer;font-weight:bold}}"
+        f".col-options{{display:flex;flex-wrap:wrap;gap:.8em;padding:.8em 1em}}"
+        f".col-options label{{display:flex;align-items:center;gap:.3em;font-size:.9em;cursor:pointer}}"
+        f"th[data-col],td[data-col]{{}}"
+        f"th[data-col][hidden],td[data-col][hidden]{{display:none !important}}"
+        f"details{{margin:1em 0;border:1px solid var(--border);border-radius:4px}}"
+        f"summary{{cursor:pointer;padding:.5em 1em;background:var(--head-bg);font-weight:bold}}"
+        f"summary:hover{{background:var(--hover-bg)}}"
+        f"details > *:not(summary){{padding:1em}}"
+        f"details[open] summary::before{{content:'▼ '}}"
+        f"details:not([open]) summary::before{{content:'▶ '}}"
         f"@media print{{"
-        f".filters,#theme-toggle,th button,.copy-row{{display:none}}"
+        f".filters,#theme-toggle,th button,.copy-row,.sev-cards,.col-toggle{{display:none}}"
         f"tbody tr:not(.file-header){{background:transparent !important}}"
         f"th,.file-header{{position:static}}"
         f"table{{page-break-inside:auto}}"
         f"tr{{page-break-inside:avoid;page-break-after:auto}}"
+        f"details{{display:block}}"
+        f"details > *:not(summary){{display:block}}"
         f"}}"
         f":focus-visible{{outline:2px solid var(--accent);outline-offset:2px}}"
         f"</style>"
@@ -641,6 +754,7 @@ def _write_html_report(report):
         f"<h1>{html.escape(report.root.name)}: {report.score}/100 - gate "
         f"{'OK' if report.gate_ok else 'FAILED'}</h1>"
         f"<p>{severity_summary}</p>"
+        f"{severity_cards_html}"
         f"<p>Сканирование {'полное' if report.scan_complete else 'неполное'}; "
         f"baseline: {len(report.baseline_findings)}; "
         f"исключено с причиной и сроком: {len(report.suppressed_findings)}</p>"
@@ -701,6 +815,22 @@ def _coverage_html(coverage):
     return (f"<h2>Охват сканирования</h2><p>Файлов-кандидатов: "
             f"{coverage['files_considered']}; сверх лимита размера: {coverage['size_limited_files']}; "
             f"ошибок доступа: {coverage['errors']}.</p>{table}")
+
+
+def _severity_cards_html(report):
+    colors = {"critical": "#b00020", "high": "#d84315", "medium": "#f9a825",
+              "low": "#558b2f", "info": "#607d8b"}
+    order = ["critical", "high", "medium", "low", "info"]
+    cards = []
+    for sev in order:
+        count = report.severities.get(sev, 0)
+        color = colors[sev]
+        cards.append(f"""
+            <div class="sev-card" data-severity="{sev}" style="border-left: 4px solid {color};" tabindex="0" role="button" aria-label="Фильтр: {sev} ({count})">
+                <span class="sev-count">{count}</span>
+                <span class="sev-label">{sev.capitalize()}</span>
+            </div>""")
+    return f'<div class="sev-cards">{"".join(cards)}</div>'
 
 
 def write_reports(outdir, root, findings, score, gate_ok, notes, history=None, delta=None,
