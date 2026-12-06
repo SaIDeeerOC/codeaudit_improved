@@ -64,14 +64,17 @@ def _finding_location(finding):
     return location
 
 
-def _read_code_snippet(file_path, line, context=3):
+def _read_code_snippet(file_path, line, root=None, context=3):
     """Read a code snippet around the given line number."""
     if not file_path or not line or line <= 0:
         return ""
+    # Resolve relative paths against root
+    path = Path(file_path)
+    if not path.is_absolute() and root:
+        path = Path(root) / path
+    if not path.is_file():
+        return "<p>Файл недоступен</p>"
     try:
-        path = Path(file_path)
-        if not path.is_file():
-            return "<p>Файл недоступен</p>"
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except (OSError, UnicodeDecodeError):
         return "<p>Файл недоступен</p>"
@@ -671,7 +674,7 @@ def _write_markdown_report(outdir, report):
     atomic_write_text(outdir / "report.md", "\n".join(markdown))
 
 
-def _html_finding_row(finding, suppressed, reason, expires, color, baseline=False):
+def _html_finding_row(finding, suppressed, reason, expires, color, baseline=False, root=None):
     location = _finding_location(finding)
     status = (f"Исключено до {html.escape(expires)}: {html.escape(reason)}"
               if suppressed else "Baseline (не влияет на score/gate)" if baseline
@@ -685,11 +688,12 @@ def _html_finding_row(finding, suppressed, reason, expires, color, baseline=Fals
     row_data = [html.escape(finding.severity), html.escape(finding.category), html.escape(finding.tool),
                 html.escape(finding.rule), html.escape(location), html.escape(finding.message),
                 html.escape(remediation), html.escape(status)]
-    cells_html = "".join(f"<td data-col=\"{i}\">{cell}</td>" for i, cell in enumerate(row_data))
+    # Fix: skip first element (severity) since it's rendered separately
+    cells_html = "".join(f"<td data-col=\"{i+1}\">{cell}</td>" for i, cell in enumerate(row_data[1:]))
     row_tsv = "\t".join(row_data)
     snippet_html = ""
     if finding.file and finding.line and finding.line > 0:
-        snippet = _read_code_snippet(finding.file, finding.line)
+        snippet = _read_code_snippet(finding.file, finding.line, root=root)
         snippet_html = f"<details class=\"code-snippet\" data-snippet-for=\"{html.escape(finding.file)}:{finding.line}\"><summary>Показать код</summary>{snippet}</details>"
     return (f"<tr data-status=\"{row_status}\" data-file=\"{html.escape(finding.file)}\" "
             f"data-line=\"{finding.line}\" "
@@ -821,7 +825,7 @@ def _html_table(report):
             f'onclick="toggleFile(this)">{html.escape(file_name)} '
             f'<span class="file-count">({len(rows)})</span> <span class="arrow">&#9660;</span></tr>')
         for finding, suppressed, reason, expires, baseline in rows:
-            body_rows.append(_html_finding_row(finding, suppressed, reason, expires, color, baseline))
+            body_rows.append(_html_finding_row(finding, suppressed, reason, expires, color, baseline, root=report.root))
     return (f'<table id="findings"><thead><tr>{headers}</tr></thead>'
             f"<tbody>{''.join(body_rows)}</tbody></table>")
 
@@ -1118,12 +1122,12 @@ def _write_html_report(report):
         f"body{{font:14px sans-serif;margin:2em;color:var(--fg);background:var(--bg)}}"
         f"table{{border-collapse:collapse;width:100%;margin-top:1em}}"
         f"td,th{{border:1px solid var(--border);padding:6px 8px;text-align:left;vertical-align:top;"
-        f"background:var(--row-bg)}}"
-        f"th{{position:sticky;top:0;background:var(--head-bg);z-index:3}}"
+        f"background:var(--row-bg);color:var(--fg)}}"
+        f"th{{position:sticky;top:0;background:var(--head-bg);z-index:3;color:var(--fg)}}"
         f".file-header{{position:sticky;top:2.5em;background:var(--head-bg);font-weight:bold;z-index:2}}"
         f".filters{{display:flex;gap:.6em;flex-wrap:wrap;margin:1em 0;align-items:center}}"
         f".filters input,.filters select{{padding:.5em;max-width:22em}}"
-        f"th button{{font:inherit;font-weight:bold;border:0;background:transparent;cursor:pointer;padding:0}}"
+        f"th button{{font:inherit;font-weight:bold;border:0;background:transparent;cursor:pointer;padding:0;color:var(--fg)}}"
         f"tr[hidden],.file-header[hidden]{{display:none}}"
         f".file-header{{cursor:pointer}}"
         f".file-header .arrow{{margin-left:.4em}}"
@@ -1146,7 +1150,9 @@ def _write_html_report(report):
         f"th[data-col],td[data-col]{{}}"
         f"th[data-col][hidden],td[data-col][hidden]{{display:none !important}}"
         f"details{{margin:1em 0;border:1px solid var(--border);border-radius:4px}}"
-        f"summary{{cursor:pointer;padding:.5em 1em;background:var(--head-bg);font-weight:bold}}"
+        f"summary{{cursor:pointer;padding:.5em 1em;background:var(--head-bg);font-weight:bold;list-style:none}}"
+        f"summary::-webkit-details-marker{{display:none}}"
+        f"summary::marker{{content:none}}"
         f"summary:hover{{background:var(--hover-bg)}}"
         f"details > *:not(summary){{padding:1em}}"
         f"details[open] summary::before{{content:'▼ '}}"
