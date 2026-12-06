@@ -64,6 +64,30 @@ def _finding_location(finding):
     return location
 
 
+def _read_code_snippet(file_path, line, context=3):
+    """Read a code snippet around the given line number."""
+    if not file_path or not line or line <= 0:
+        return ""
+    try:
+        path = Path(file_path)
+        if not path.is_file():
+            return "<p>Файл недоступен</p>"
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return "<p>Файл недоступен</p>"
+    
+    start = max(0, line - context - 1)
+    end = min(len(lines), line + context)
+    snippet_lines = []
+    for i in range(start, end):
+        line_num = i + 1
+        code = html.escape(lines[i][:200])
+        cls = "problem-line" if line_num == line else ""
+        snippet_lines.append(
+            f"<div class=\"{cls}\"><span class=\"line-num\">{line_num:4d} | </span>{code}</div>")
+    return f"<pre>{''.join(snippet_lines)}</pre>"
+
+
 def _sarif_rule_id(finding):
     return f"{finding.tool}/{finding.rule}"
 
@@ -200,7 +224,193 @@ def _write_csv_report(outdir, report):
     atomic_write_text(outdir / "report.csv", buffer.getvalue())
 
 
-def _write_junit_report(outdir, report):
+def _get_git_blame(root, file_path, line):
+    """Get git blame info for a specific file and line."""
+    import subprocess
+    try:
+        result = subprocess.run(
+            ["git", "blame", "-L", f"{line},{line}", "--porcelain", file_path],
+            capture_output=True, text=True, cwd=root, timeout=10
+        )
+        if result.returncode != 0:
+            return ""
+        for line_text in result.stdout.splitlines():
+            if line_text.startswith("author "):
+                return line_text[7:]
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        pass
+    return ""
+
+
+def _write_vscode_report(outdir, report):
+    """Generate VS Code diagnostics JSON file."""
+    diagnostics = []
+    for finding in report.findings:
+        diagnostics.append({
+            "file": finding.file,
+            "line": finding.line,
+            "severity": "error" if finding.severity in ("high", "critical") else "warning" if finding.severity == "medium" else "info",
+            "message": finding.message,
+            "source": "CodeAudit",
+            "code": finding.rule,
+            "category": finding.category,
+        })
+    for finding in report.baseline_findings:
+        diagnostics.append({
+            "file": finding.file,
+            "line": finding.line,
+            "severity": "info",
+            "message": f"[baseline] {finding.message}",
+            "source": "CodeAudit",
+            "code": finding.rule,
+            "category": finding.category,
+        })
+    data = {"version": "1.0", "diagnostics": diagnostics}
+    atomic_write_text(outdir / "report.vscode.json", json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _generate_patch(outdir, report):
+    """Generate a unified diff patch for auto-fixable findings."""
+    import difflib
+    import subprocess
+    patch_lines = []
+    root = report.root
+    
+    for finding in report.findings:
+        if finding.rule != "bare-except" or not finding.file or not finding.line:
+            continue
+        try:
+            path = Path(finding.file)
+            if not path.is_absolute():
+                path = root / path
+            if not path.is_file():
+                continue
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        except (OSError, UnicodeDecodeError):
+            continue
+        
+        idx = finding.line - 1
+        if 0 <= idx < len(lines) and "except:" in lines[idx]:
+            original = lines[idx]
+            fixed = original.replace("except:", "except Exception:")
+            if original != fixed:
+                diff = difflib.unified_diff(
+                    [original], [fixed],
+                    fromfile=f"a/{finding.file}",
+                    tofile=f"b/{finding.file}",
+                    lineterm=""
+                )
+                patch_lines.extend(diff)
+                patch_lines.append("")
+    
+    if patch_lines:
+        atomic_write_text(outdir / "report.patch", "\n".join(patch_lines))
+    """Generate HTML for git diff with finding highlights."""
+    import subprocess
+    try:
+        result = subprocess.run(
+            ["git", "diff", "HEAD"],
+            capture_output=True, text=True, cwd=root, timeout=30
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return ""
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return ""
+    
+    diff_lines = result.stdout.splitlines()
+    html_lines = []
+    for line in diff_lines:
+        escaped = html.escape(line)
+        if line.startswith("+") and not line.startswith("+++"):
+            html_lines.append(f"<div class=\"diff-add\">{escaped}</div>")
+        elif line.startswith("-") and not line.startswith("---"):
+            html_lines.append(f"<div class=\"diff-del\">{escaped}</div>")
+        elif line.startswith("@@"):
+            html_lines.append(f"<div class=\"diff-hunk\">{escaped}</div>")
+        elif line.startswith("diff ") or line.startswith("index "):
+            html_lines.append(f"<div class=\"diff-meta\">{escaped}</div>")
+        else:
+            html_lines.append(f"<div>{escaped}</div>")
+    
+    return f"<h2>Git Diff</h2><pre class=\"git-diff\">{''.join(html_lines)}</pre>"
+    """Get git blame info for a specific file and line."""
+    import subprocess
+    try:
+        result = subprocess.run(
+            ["git", "blame", "-L", f"{line},{line}", "--porcelain", file_path],
+            capture_output=True, text=True, cwd=root, timeout=10
+        )
+        if result.returncode != 0:
+            return ""
+        for line_text in result.stdout.splitlines():
+            if line_text.startswith("author "):
+                return line_text[7:]
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        pass
+    return ""
+    """Generate a unified diff patch for auto-fixable findings."""
+    import difflib
+    patch_lines = []
+    patched_files = set()
+    
+    fixable_rules = {
+        "bare-except": lambda line: line.replace("except:", "except Exception:"),
+        "commented-code": None,  # handled separately
+    }
+    
+    for finding in report.findings:
+        if finding.rule not in fixable_rules or not finding.file or not finding.line:
+            continue
+        try:
+            path = Path(finding.file)
+            if not path.is_file():
+                continue
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        except (OSError, UnicodeDecodeError):
+            continue
+        
+        if finding.rule == "bare-except":
+            idx = finding.line - 1
+            if 0 <= idx < len(lines) and "except:" in lines[idx]:
+                original = lines[idx]
+                fixed = original.replace("except:", "except Exception:")
+                if original != fixed:
+                    diff = difflib.unified_diff(
+                        [original], [fixed],
+                        fromfile=f"a/{finding.file}",
+                        tofile=f"b/{finding.file}",
+                        lineterm=""
+                    )
+                    patch_lines.extend(diff)
+                    patch_lines.append("")
+                    patched_files.add(finding.file)
+    
+    if patch_lines:
+        atomic_write_text(outdir / "report.patch", "\n".join(patch_lines))
+    """Generate VS Code diagnostics JSON file."""
+    diagnostics = []
+    for finding in report.findings:
+        diagnostics.append({
+            "file": finding.file,
+            "line": finding.line,
+            "severity": "error" if finding.severity in ("high", "critical") else "warning" if finding.severity == "medium" else "info",
+            "message": finding.message,
+            "source": "CodeAudit",
+            "code": finding.rule,
+            "category": finding.category,
+        })
+    for finding in report.baseline_findings:
+        diagnostics.append({
+            "file": finding.file,
+            "line": finding.line,
+            "severity": "info",
+            "message": f"[baseline] {finding.message}",
+            "source": "CodeAudit",
+            "code": finding.rule,
+            "category": finding.category,
+        })
+    data = {"version": "1.0", "diagnostics": diagnostics}
+    atomic_write_text(outdir / "report.vscode.json", json.dumps(data, ensure_ascii=False, indent=2))
     failures = 0
     cases = []
     for finding in report.findings:
@@ -298,6 +508,66 @@ def _score_chart_svg(report):
             f"<text x=\"{width/2}\" y=\"{height - 6}\" font-size=\"12\" fill=\"var(--muted)\" text-anchor=\"middle\">Дата</text>"
             f"<text x=\"{padding/2}\" y=\"{height/2}\" font-size=\"12\" fill=\"var(--muted)\" text-anchor=\"middle\" "
             f"transform=\"rotate(-90 {padding/2},{height/2})\">Оценка</text></svg>")
+
+
+def _severity_trend_svg(report):
+    history = [entry for entry in (report.history or []) if isinstance(entry, dict)]
+    points = []
+    for entry in history:
+        date = entry.get("date", "")
+        severities = entry.get("severities", {})
+        severities = severities if isinstance(severities, dict) else {}
+        points.append((date, {
+            "critical": _history_count(severities.get("critical")),
+            "high": _history_count(severities.get("high")),
+            "medium": _history_count(severities.get("medium")),
+            "low": _history_count(severities.get("low")),
+        }))
+    if len(points) < 2:
+        return ""
+    width, height, padding = 720, 260, 45
+    colors = {"critical": "#b00020", "high": "#d84315", "medium": "#f9a825", "low": "#558b2f"}
+    dates = [p[0] for p in points]
+    max_count = max(max(p[1].values()) for p in points) or 1
+    x_step = (width - 2 * padding) / (len(points) - 1)
+    y_top = padding
+    y_bottom = height - padding
+    
+    lines = ""
+    for sev in ["critical", "high", "medium", "low"]:
+        path = []
+        for index, (_, sevs) in enumerate(points):
+            x = padding + index * x_step
+            y = y_bottom - (sevs[sev] / max_count) * (y_bottom - y_top)
+            path.append(f"{'L' if index else 'M'}{x:.1f},{y:.1f}")
+        lines += f"<polyline points=\"{' '.join(path)}\" fill=\"none\" stroke=\"{colors[sev]}\" stroke-width=\"2\"/>"
+    
+    # Legend
+    legend = ""
+    for i, sev in enumerate(["critical", "high", "medium", "low"]):
+        legend += f"<rect x=\"{width - 80}\" y=\"{padding + i * 18}\" width=\"12\" height=\"12\" fill=\"{colors[sev]}\"/>"
+        legend += f"<text x=\"{width - 62}\" y=\"{padding + i * 18 + 10}\" font-size=\"10\" fill=\"var(--muted)\">{sev}</text>"
+    
+    # X labels
+    x_labels = "".join(
+        f"<text x=\"{padding + index * x_step:.1f}\" y=\"{height - padding + 16}\" "
+        f"font-size=\"10\" fill=\"var(--muted)\" text-anchor=\"middle\">{html.escape(dates[index])}</text>"
+        for index in range(len(dates)))
+    # Y labels
+    y_labels = ""
+    for i in range(5):
+        val = int(max_count * i / 4)
+        y = y_bottom - (val / max_count) * (y_bottom - y_top)
+        y_labels += f"<text x=\"{padding - 5}\" y=\"{y + 4:.1f}\" font-size=\"10\" fill=\"var(--muted)\" text-anchor=\"end\">{val}</text>"
+    
+    return (f"<h2>Тренд критичности</h2>"
+            f"<svg width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" "
+            f"role=\"img\" aria-label=\"Тренд критичности\" style=\"max-width:100%;height:auto\">"
+            f"<rect x=\"0\" y=\"0\" width=\"{width}\" height=\"{height}\" fill=\"var(--bg)\"/>{y_labels}"
+            f"{lines}{x_labels}{legend}"
+            f"<text x=\"{width/2}\" y=\"{height - 6}\" font-size=\"12\" fill=\"var(--muted)\" text-anchor=\"middle\">Дата</text>"
+            f"<text x=\"{padding/2}\" y=\"{height/2}\" font-size=\"12\" fill=\"var(--muted)\" text-anchor=\"middle\" "
+            f"transform=\"rotate(-90 {padding/2},{height/2})\">Кол-во</text></svg>")
 
 
 def _append_markdown_findings(markdown, findings):
@@ -417,14 +687,21 @@ def _html_finding_row(finding, suppressed, reason, expires, color, baseline=Fals
                 html.escape(remediation), html.escape(status)]
     cells_html = "".join(f"<td data-col=\"{i}\">{cell}</td>" for i, cell in enumerate(row_data))
     row_tsv = "\t".join(row_data)
+    snippet_html = ""
+    if finding.file and finding.line and finding.line > 0:
+        snippet = _read_code_snippet(finding.file, finding.line)
+        snippet_html = f"<details class=\"code-snippet\" data-snippet-for=\"{html.escape(finding.file)}:{finding.line}\"><summary>Показать код</summary>{snippet}</details>"
     return (f"<tr data-status=\"{row_status}\" data-file=\"{html.escape(finding.file)}\" "
+            f"data-line=\"{finding.line}\" "
             f"data-severity=\"{html.escape(finding.severity)}\" "
             f"data-category=\"{html.escape(finding.category)}\" "
+            f"data-rule=\"{html.escape(finding.rule)}\" "
             f"data-search=\"{html.escape(searchable)}\" "
             f"data-row-tsv=\"{html.escape(row_tsv)}\">"
             f"<td style='color:{color[finding.severity]};font-weight:bold' data-col=\"0\">{html.escape(finding.severity)}</td>"
             f"{cells_html}"
-            f"<td data-col=\"8\"><button type=\"button\" class=\"copy-row\" title=\"Копировать строку\" aria-label=\"Копировать строку\">📋</button></td></tr>")
+            f"<td data-col=\"8\"><button type=\"button\" class=\"copy-row\" title=\"Копировать строку\" aria-label=\"Копировать строку\">📋</button></td></tr>"
+            f"{snippet_html}")
 
 
 def _history_html(report):
@@ -473,6 +750,18 @@ def _html_filters(report):
         f"<option value=\"{html.escape(severity)}\">{html.escape(severity)}</option>"
         for severity in SEV)
     
+    # File filter options
+    files = sorted({f.file for f in report.findings} | {f.file for f in report.baseline_findings} | {item.finding.file for item in report.suppressed_findings})
+    file_options = "".join(
+        f"<option value=\"{html.escape(f)}\">{html.escape(f)}</option>"
+        for f in files if f)
+    
+    # Rule filter options
+    rules = sorted({f.rule for f in report.findings} | {f.rule for f in report.baseline_findings} | {item.finding.rule for item in report.suppressed_findings})
+    rule_options = "".join(
+        f"<option value=\"{html.escape(r)}\">{html.escape(r)}</option>"
+        for r in rules if r)
+    
     # Column toggle options
     col_titles = ["Категория", "Инструмент", "Правило", "Место", "Описание", "Что проверить", "Статус / причина"]
     col_options = "".join(
@@ -483,13 +772,18 @@ def _html_filters(report):
         "<div class=\"filters\">"
         "<label>Поиск <input id=\"search\" type=\"search\" "
         "placeholder=\"Файл, правило или описание\"></label>"
+        "<label><input type=\"checkbox\" id=\"regex-mode\"> Regex</label>"
         f"<label>Критичность <select id=\"severity\"><option value=\"\">Все</option>"
         f"{severity_options}</select></label>"
         f"<label>Категория <select id=\"category\"><option value=\"\">Все</option>"
         f"{category_options}</select></label>{status_filter}"
+        f"<label>Файл <select id=\"file-filter\"><option value=\"\">Все</option>{file_options}</select></label>"
+        f"<label>Правило <select id=\"rule-filter\"><option value=\"\">Все</option>{rule_options}</select></label>"
         "<button id=\"copy-table\" type=\"button\" title=\"Копировать видимые строки (TSV)\">Копировать таблицу</button>"
         "<button id=\"export-csv\" type=\"button\" title=\"Экспорт видимых строк (CSV)\">CSV</button>"
         "<button id=\"export-json\" type=\"button\" title=\"Экспорт видимых строк (JSON)\">JSON</button>"
+        "<button id=\"export-md\" type=\"button\" title=\"Экспорт видимых строк (Markdown)\">MD</button>"
+        "<a href=\"report.vscode.json\" target=\"_blank\" style=\"padding:0.5em 0.8em;border:1px solid var(--border);background:var(--head-bg);border-radius:3px;text-decoration:none;color:var(--fg);font-size:0.9em\" title=\"VS Code diagnostics\">VS Code</a>"
         "<span id=\"result-count\" aria-live=\"polite\"></span></div>"
         f"<details class=\"col-toggle\" id=\"col-toggle\">"
         f"<summary>Колонки <span id=\"col-count\">(8/8)</span></summary>"
@@ -547,11 +841,21 @@ else if(dir==='desc')btn.setAttribute('aria-sort','descending');
 function showToast(btn, msg){const old=btn.textContent;btn.textContent=msg;setTimeout(()=>btn.textContent=old,1500);}
 (()=>{const rows=[...document.querySelectorAll('#findings tbody tr:not(.file-header)')];
 const headers=[...document.querySelectorAll('#findings tbody tr.file-header')];
-const controls=['search','severity','category','status'].map(id=>document.getElementById(id)).filter(Boolean);
+const controls=['search','severity','category','status','file-filter','rule-filter'].map(id=>document.getElementById(id)).filter(Boolean);
 const update=()=>{const q=(document.getElementById('search').value||'').toLocaleLowerCase();
+const regexMode=document.getElementById('regex-mode')?.checked;
+let re=null;if(regexMode&&q){try{re=new RegExp(q,'i');}catch(e){re=null;}}
 let activeFilter=false;controls.forEach(c=>{if(c.id!=='search'&&c.value)activeFilter=true;});
-let visible=0;for(const row of rows){const ok=(!q||row.dataset.search.toLocaleLowerCase().includes(q))&&
-controls.every(c=>c.id==='search'||!c.value||row.dataset[c.id]===c.value);
+let visible=0;for(const row of rows){let searchOk=true;
+if(q){if(re){searchOk=re.test(row.dataset.search);}else{searchOk=row.dataset.search.toLocaleLowerCase().includes(q);}}
+const filterOk=controls.every(c=>{
+if(c.id==='search'||c.id==='regex-mode')return true;
+if(!c.value)return true;
+if(c.id==='file-filter')return row.dataset.file===c.value;
+if(c.id==='rule-filter')return row.dataset.rule===c.value;
+return row.dataset[c.id]===c.value;
+});
+const ok=searchOk&&filterOk;
 row.hidden=!ok;if(ok)visible++;}
 for(const header of headers){let hasVisible=false;let el=header.nextElementSibling;
 while(el&&!el.classList.contains('file-header')){if(!el.hidden){hasVisible=true;break;}el=el.nextElementSibling;}
@@ -559,17 +863,46 @@ if(q||activeFilter){header.hidden=!hasVisible;if(hasVisible)header.classList.rem
 else{header.hidden=false;}}
 document.getElementById('result-count').textContent=`\u041f\u043e\u043a\u0430\u0437\u0430\u043d\u043e ${visible} \u0438\u0437 ${rows.length}`;};
 for(const control of controls)control.addEventListener(control.tagName==='SELECT'?'change':'input',update);
-for(const button of document.querySelectorAll('[data-sort]'))button.addEventListener('click',()=>{
-const column=Number(button.dataset.sort),direction=button.dataset.direction==='asc'?-1:1;
+document.getElementById('regex-mode')?.addEventListener('change',update);
+// Multi-sort with Shift+click
+let sortState=[];
+function applySort(){
 const severityOrder=['critical','high','medium','low','info'];
-rows.sort((a,b)=>{const x=a.cells[column].textContent.trim(),y=b.cells[column].textContent.trim();
-if(column===0)return (severityOrder.indexOf(x)-severityOrder.indexOf(y))*direction;
-return x.localeCompare(y,undefined,{numeric:true,sensitivity:'base'})*direction;});
-button.dataset.direction=direction===1?'asc':'desc';
-setAriaSort(button);
+rows.sort((a,b)=>{
+for(const s of sortState){
+const col=s.col,direction=s.dir;
+const x=a.cells[col].textContent.trim(),y=b.cells[col].textContent.trim();
+let cmp=0;
+if(col===0)cmp=severityOrder.indexOf(x)-severityOrder.indexOf(y);
+else cmp=x.localeCompare(y,undefined,{numeric:true,sensitivity:'base'});
+if(cmp!==0)return cmp*direction;
+}
+return 0;
+});
 const tbody=document.querySelector('#findings tbody');
 for(const row of rows)tbody.appendChild(row);
-update();});
+update();
+}
+function updateSortIndicators(){
+document.querySelectorAll('[data-sort]').forEach(btn=>{
+const idx=sortState.findIndex(s=>s.col===Number(btn.dataset.sort));
+if(idx>=0){btn.dataset.direction=sortState[idx].dir===1?'desc':'asc';
+btn.setAttribute('aria-sort',sortState[idx].dir===1?'descending':'ascending');
+btn.textContent=btn.textContent.replace(/\\s*\\d+$/,'')+' '+(idx+1);
+}else{btn.removeAttribute('aria-sort');btn.textContent=btn.textContent.replace(/\\s*\\d+$/,'');}
+});
+}
+for(const button of document.querySelectorAll('[data-sort]'))button.addEventListener('click',e=>{
+const column=Number(button.dataset.sort);
+const existing=sortState.find(s=>s.col===column);
+if(e.shiftKey){
+if(existing){existing.dir*=-1;}else{sortState.push({col:column,dir:1});}
+}else{
+sortState=existing?[{col:column,dir:existing.dir*-1}]:[{col:column,dir:1}];
+}
+updateSortIndicators();
+applySort();
+});
 document.getElementById('copy-table').addEventListener('click',()=>{
 const visibleRows=rows.filter(r=>!r.hidden);
 const header=['Sev','Категория','Инструмент','Правило','Место','Описание','Что проверить','Статус / причина'].join('\\t');
@@ -647,7 +980,19 @@ const json=JSON.stringify(data,null,2);
 copyText(json);
 showToast(document.getElementById('export-json'), 'JSON скопирован!');
 });
-// Keyboard navigation for table rows
+// Export MD
+document.getElementById('export-md').addEventListener('click',()=>{
+const visibleRows=rows.filter(r=>!r.hidden);
+if(!visibleRows.length){alert('Нет видимых строк для экспорта');return;}
+const header=['| Sev | Категория | Инструмент | Правило | Место | Описание |', '|---|---|---|---|---|---|'];
+const data=visibleRows.map(r=>{
+const vals=(r.dataset.rowTsv||'').split('\\t');
+return '| '+vals.slice(0,6).join(' | ')+' |';
+});
+const md=header.join('\\n')+'\\n'+data.join('\\n');
+copyText(md);
+showToast(document.getElementById('export-md'), 'MD скопирован!');
+});
 let focusedIndex=-1;
 function focusRow(idx){if(idx<0||idx>=rows.length)return;const row=rows[idx];if(row.hidden)return;
 row.focus();focusedIndex=idx;}
@@ -658,12 +1003,59 @@ else if(e.key==='ArrowUp'){e.preventDefault();focusRow(focusedIndex-1);}
 else if(e.key==='Enter'||e.key===' '){const row=rows[focusedIndex];
 if(row&&!row.hidden){const btn=row.querySelector('.copy-row');if(btn)btn.click();}}
 });
-// Make rows focusable
+// Show git blame on row click
+rows.forEach(row=>{
+row.addEventListener('click',e=>{
+if(e.target.classList.contains('copy-row'))return;
+const key=row.dataset.file+':'+row.dataset.line;
+const author=(window.__blameData||{})[key];
+if(author){const tip=document.createElement('span');
+tip.textContent='Автор: '+author;
+tip.style.cssText='position:absolute;background:var(--head-bg);border:1px solid var(--border);padding:4px 8px;border-radius:4px;font-size:12px;z-index:10;';
+row.style.position='relative';
+row.appendChild(tip);
+setTimeout(()=>tip.remove(),3000);}
+});
+});
 rows.forEach((row,i)=>{row.tabIndex=0;row.addEventListener('focus',()=>{focusedIndex=i;});});
 // Initialize aria-sort
 document.querySelectorAll('[data-sort]').forEach(setAriaSort);
 update();})();
 </script>"""
+
+
+
+
+def _git_diff_html(root):
+    """Generate HTML for git diff with finding highlights."""
+    import subprocess
+    try:
+        result = subprocess.run(
+            ['git', 'diff', 'HEAD'],
+            capture_output=True, text=True, cwd=root, timeout=30
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return ''
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return ''
+    
+    diff_lines = result.stdout.splitlines()
+    html_lines = []
+    for line in diff_lines:
+        escaped = html.escape(line)
+        if line.startswith('+') and not line.startswith('+++'):
+            html_lines.append('<div class="diff-add">' + escaped + '</div>')
+        elif line.startswith('-') and not line.startswith('---'):
+            html_lines.append('<div class="diff-del">' + escaped + '</div>')
+        elif line.startswith('@@'):
+            html_lines.append('<div class="diff-hunk">' + escaped + '</div>')
+        elif line.startswith('diff ') or line.startswith('index '):
+            html_lines.append('<div class="diff-meta">' + escaped + '</div>')
+        else:
+            html_lines.append('<div>' + escaped + '</div>')
+    
+    return '<h2>Git Diff</h2><pre class="git-diff">' + ''.join(html_lines) + '</pre>'
+
 
 
 def _write_html_report(report):
@@ -672,6 +1064,8 @@ def _write_html_report(report):
                   "</ul>") if report.notes else ""
     history_html = _history_html(report)
     chart_html = _score_chart_svg(report)
+    trend_html = _severity_trend_svg(report)
+    git_diff_html = _git_diff_html(report.root)
     coverage_html = _coverage_html(report.coverage)
     changes_html = _changes_html(report.finding_changes)
     provenance_html = _provenance_html(report.provenance)
@@ -680,6 +1074,20 @@ def _write_html_report(report):
     severity_cards_html = _severity_cards_html(report)
     theme_toggle = ('<button id="theme-toggle" type="button" style="float:right;margin-bottom:0.5em;'
                     'padding:0.4em 0.8em;cursor:pointer">Тёмная тема</button>')
+    # Compute git blame data for findings
+    blame_data = {}
+    if report.findings:
+        seen_files = set()
+        for finding in report.findings:
+            if not finding.file or not finding.line:
+                continue
+            key = f"{finding.file}:{finding.line}"
+            if key in blame_data:
+                continue
+            if finding.file not in seen_files:
+                seen_files.add(finding.file)
+            author = _get_git_blame(report.root, finding.file, finding.line)
+            blame_data[key] = author
     
     # Wrap sections in <details>
     def wrap_details(content, summary_text, open_by_default=False):
@@ -695,6 +1103,10 @@ def _write_html_report(report):
     # Chart stays open by default
     if chart_html:
         chart_html = wrap_details(chart_html, "Динамика оценки", open_by_default=True)
+    if trend_html:
+        trend_html = wrap_details(trend_html, "Тренд критичности", open_by_default=True)
+    if git_diff_html:
+        git_diff_html = wrap_details(git_diff_html, "Git Diff")
 
     return "".join((
         f"<!doctype html><meta charset=utf-8><title>Audit</title>"
@@ -739,6 +1151,26 @@ def _write_html_report(report):
         f"details > *:not(summary){{padding:1em}}"
         f"details[open] summary::before{{content:'▼ '}}"
         f"details:not([open]) summary::before{{content:'▶ '}}"
+        f".code-snippet{{font-family:monospace;font-size:12px;margin:.5em 0}}"
+        f".code-snippet pre{{background:var(--bg);padding:.5em;border-radius:4px;overflow-x:auto;margin:0}}"
+        f".code-snippet .line-num{{color:var(--muted);user-select:none}}"
+        f".code-snippet .problem-line{{background:rgba(255,0,0,.15);font-weight:bold}}"
+        f".code-snippet .problem-line .line-num{{color:#b00020}}"
+        f".diff-add{{background:rgba(0,128,0,.15);color:#2e7d32}}"
+        f".diff-del{{background:rgba(255,0,0,.15);color:#c62828}}"
+        f".diff-hunk{{color:var(--accent);font-weight:bold}}"
+        f".diff-meta{{color:var(--muted);font-style:italic}}"
+        f".git-diff{{font-family:monospace;font-size:12px;overflow-x:auto;max-height:400px;overflow-y:auto}}"
+        f".diff-new{{background:rgba(0,128,0,.1)}}"
+        f".diff-reopened{{background:rgba(255,165,0,.1)}}"
+        f".diff-resolved{{background:rgba(255,0,0,.1);text-decoration:line-through;opacity:.7}}"
+        f".dashboard{{display:flex;gap:.5em;flex-wrap:wrap;margin:1em 0}}"
+        f".dash-card{{flex:1;min-width:200px;padding:1em;background:var(--row-bg);border:1px solid var(--border);border-radius:4px}}"
+        f".dash-card h4{{margin:0 0 .5em 0;font-size:.9em;color:var(--muted)}}"
+        f".dash-card ul{{list-style:none;padding:0;margin:0}}"
+        f".dash-card li{{display:flex;justify-content:space-between;padding:.3em 0;border-bottom:1px solid var(--border)}}"
+        f".dash-card li:last-child{{border-bottom:none}}"
+        f".dash-count{{font-weight:bold;color:var(--accent)}}"
         f"@media print{{"
         f".filters,#theme-toggle,th button,.copy-row,.sev-cards,.col-toggle{{display:none}}"
         f"tbody tr:not(.file-header){{background:transparent !important}}"
@@ -758,8 +1190,11 @@ def _write_html_report(report):
         f"<p>Сканирование {'полное' if report.scan_complete else 'неполное'}; "
         f"baseline: {len(report.baseline_findings)}; "
         f"исключено с причиной и сроком: {len(report.suppressed_findings)}</p>"
-        f"{notes_html}{provenance_html}{history_html}{chart_html}{changes_html}{coverage_html}"
-        f"{_html_filters(report)}{_html_table(report)}{_HTML_SCRIPT}"
+        f"{_dashboard_html(report)}"
+        f"{notes_html}{provenance_html}{history_html}{chart_html}{trend_html}{git_diff_html}{changes_html}{coverage_html}"
+        f"{_html_filters(report)}{_html_table(report)}"
+        f"<script>window.__blameData={json.dumps(blame_data, ensure_ascii=False)};</script>"
+        f"{_HTML_SCRIPT}"
         f"<script>(()=>{{const btn=document.getElementById('theme-toggle');"
         f"const dark=localStorage.getItem('codeaudit-theme')==='dark'||"
         f"(!localStorage.getItem('codeaudit-theme')&&window.matchMedia('(prefers-color-scheme: dark)').matches);"
@@ -778,11 +1213,18 @@ def _changes_html(changes):
     for key, label in (("new", "Новые"), ("reopened", "Повторно появившиеся"),
                        ("resolved", "Устранённые")):
         for item in changes.get(key, []):
+            sev = html.escape(str(item.get("severity", "info")))
+            color = {"critical": "#b00020", "high": "#d84315", "medium": "#f9a825",
+                     "low": "#558b2f", "info": "#607d8b"}.get(item.get("severity", "info"), "#666")
+            status_class = "diff-new" if key == "new" else "diff-reopened" if key == "reopened" else "diff-resolved"
             rows.append(
-                f"<tr><td>{label}</td><td>{html.escape(str(item.get('rule', '?')))}</td>"
+                f"<tr class=\"{status_class}\">"
+                f"<td>{label}</td>"
+                f"<td style=\"color:{color};font-weight:bold\">{sev}</td>"
+                f"<td>{html.escape(str(item.get('rule', '?')))}</td>"
                 f"<td>{html.escape(str(item.get('file', '')))}:{int(item.get('line', 0))}</td>"
-                f"<td>{html.escape(str(item.get('severity', 'info')))}</td></tr>")
-    table = ("<table><tr><th>Статус<th>Правило<th>Файл<th>Критичность</tr>"
+                f"<td>{'+' if key in ('new', 'reopened') else '-'}</td></tr>")
+    table = ("<table><tr><th>Статус<th>Sev<th>Правило<th>Файл<th>Изменение</tr>"
              + "".join(rows) + "</table>") if rows else "<p>Изменений нет.</p>"
     return "<h2>Изменения находок между запусками</h2>" + table
 
@@ -833,6 +1275,55 @@ def _severity_cards_html(report):
     return f'<div class="sev-cards">{"".join(cards)}</div>'
 
 
+def _dashboard_html(report):
+    from collections import Counter
+    # Top files
+    file_counts = Counter(f.file or "(без файла)" for f in report.findings)
+    top_files = file_counts.most_common(5)
+    # Top rules
+    rule_counts = Counter(f.rule for f in report.findings)
+    top_rules = rule_counts.most_common(5)
+    # Categories
+    categories = report.categories.most_common() if hasattr(report.categories, 'most_common') else sorted(report.categories.items(), key=lambda x: -x[1])
+    
+    def make_list(items, title):
+        if not items:
+            return ""
+        rows = "".join(f"<li><span class=\"dash-count\">{count}</span> {html.escape(name)}</li>" for name, count in items)
+        return f"<div class=\"dash-card\"><h4>{title}</h4><ul>{rows}</ul></div>"
+    
+    files_html = make_list(top_files, "Топ файлов")
+    rules_html = make_list(top_rules, "Топ правил")
+    cats_html = make_list(categories[:5], "Топ категорий")
+    
+    return f"<div class=\"dashboard\">{files_html}{rules_html}{cats_html}</div>"
+
+
+
+
+
+
+def _write_junit_report(outdir, report):
+    failures = 0
+    cases = []
+    for finding in report.findings:
+        failed = finding.severity in ("high", "critical")
+        if failed:
+            failures += 1
+        body = ""
+        if failed:
+            body = (f'<failure message="{xml_escape(finding.message)}" '
+                    f'type="{xml_escape(finding.rule)}">{xml_escape(finding.message)}</failure>')
+        cases.append(f'  <testcase name="{xml_escape(finding.rule)}" '
+                     f'file="{xml_escape(finding.file)}" line="{finding.line}">{body}</testcase>')
+    xml = ("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+           f"<testsuite name=\"CodeAudit\" tests=\"{len(report.findings)}\" "
+           f"failures=\"{failures}\" errors=\"0\">\n"
+           + "\n".join(cases) + "\n</testsuite>\n")
+    atomic_write_text(outdir / "report.junit.xml", xml)
+
+
+
 def write_reports(outdir, root, findings, score, gate_ok, notes, history=None, delta=None,
                   elapsed=None, scan_complete=True, suppressed_findings=None, coverage=None,
                   baseline_findings=None, finding_changes=None, provenance=None, fingerprints=None,
@@ -864,7 +1355,7 @@ def write_reports(outdir, root, findings, score, gate_ok, notes, history=None, d
     if formats is None:
         formats = {"json", "md", "html", "sarif"}
     elif "all" in formats:
-        formats = {"json", "md", "html", "sarif", "csv", "junit"}
+        formats = {"json", "md", "html", "sarif", "csv", "junit", "vscode", "patch"}
     if "json" in formats:
         _write_json_report(outdir, report, summary)
     if "md" in formats:
@@ -877,3 +1368,7 @@ def write_reports(outdir, root, findings, score, gate_ok, notes, history=None, d
         _write_csv_report(outdir, report)
     if "junit" in formats:
         _write_junit_report(outdir, report)
+    if "vscode" in formats or "all" in (formats or set()):
+        _write_vscode_report(outdir, report)
+    if "patch" in formats or "all" in (formats or set()):
+        _generate_patch(outdir, report)

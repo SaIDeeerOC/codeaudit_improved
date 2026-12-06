@@ -64,7 +64,7 @@ def main():
     print(f"Создан учебный репозиторий с дефектами: {root}\n")
     rc = subprocess.run([sys.executable, str(HERE / "pipeline.py"), str(root),
                          "--out", str(HERE / "demo_out"),
-                         "--config", str(HERE / "config.toml")]).returncode
+                          "--config", str(HERE / "config.toml")]).returncode
     print(f"\nКод возврата: {rc} (1 = quality gate НЕ пройден - так и задумано:")
     print("дефекты в демо-репозитории есть, конвейер должен был их найти и отказать)")
     print(f"HTML-отчёт (открыть в браузере): {HERE / 'demo_out' / 'report.html'}")

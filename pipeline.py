@@ -172,7 +172,7 @@ def main(argv=None):
                         help="отключить прогресс-бар (полезно в не-tty и CI режимах)")
     args = parser.parse_args(argv)
 
-    allowed_formats = {"json", "md", "html", "sarif", "csv", "junit", "all"}
+    allowed_formats = {"json", "md", "html", "sarif", "csv", "junit", "vscode", "patch", "all"}
     if args.format:
         formats = {item.strip() for item in args.format.split(",") if item.strip()}
         unknown = formats - allowed_formats
@@ -180,7 +180,7 @@ def main(argv=None):
             parser.error(f"неизвестные форматы --format: {', '.join(sorted(unknown))}; "
                          f"допустимые: {', '.join(sorted(allowed_formats))}")
         if "all" in formats:
-            formats = {"json", "md", "html", "sarif", "csv", "junit"}
+            formats = {"json", "md", "html", "sarif", "csv", "junit", "vscode", "patch"}
     else:
         formats = {"json", "md", "html", "sarif"}
 
