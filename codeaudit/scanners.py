@@ -40,7 +40,7 @@ SECRET_RE: list[tuple[str, re.Pattern[str], str, str]] = [
 
 SRC_SUFFIXES: set[str] = {".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".c", ".h", ".cpp", ".cs", ".go", ".php", ".rb", ".rs", ".sh"}
 JS_SUFFIXES: set[str] = {".js", ".ts", ".jsx", ".tsx"}
-PATTERN_RULE: tuple[str, set[str] | None, re.Pattern[str], str, str]
+PATTERN_RULE = tuple[str, set[str] | None, re.Pattern[str], str, str]
 PATTERN_RULES: list[PATTERN_RULE] = [
     ("js-eval", JS_SUFFIXES, re.compile(r"\beval\s*\(|new\s+Function\s*\("), "high", "eval/Function: выполнение произвольного кода"),
     ("js-innerhtml", JS_SUFFIXES, re.compile(r"\.innerHTML\s*=|document\.write\s*\("), "medium", "Возможный XSS (innerHTML/document.write)"),
