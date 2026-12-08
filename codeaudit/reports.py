@@ -246,7 +246,8 @@ def _get_git_blame(root, file_path, line):
     try:
         result = subprocess.run(
             ["git", "blame", "-L", f"{line},{line}", "--porcelain", file_path],
-            capture_output=True, text=True, cwd=root, timeout=10
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            cwd=root, timeout=10
         )
         if result.returncode != 0:
             return ""
@@ -321,129 +322,6 @@ def _generate_patch(outdir, report):
     
     if patch_lines:
         atomic_write_text(outdir / "report.patch", "\n".join(patch_lines))
-    """Generate HTML for git diff with finding highlights."""
-    import subprocess
-    try:
-        result = subprocess.run(
-            ["git", "diff", "HEAD"],
-            capture_output=True, text=True, cwd=root, timeout=30
-        )
-        if result.returncode != 0 or not result.stdout.strip():
-            return ""
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        return ""
-    
-    diff_lines = result.stdout.splitlines()
-    html_lines = []
-    for line in diff_lines:
-        escaped = html.escape(line)
-        if line.startswith("+") and not line.startswith("+++"):
-            html_lines.append(f"<div class=\"diff-add\">{escaped}</div>")
-        elif line.startswith("-") and not line.startswith("---"):
-            html_lines.append(f"<div class=\"diff-del\">{escaped}</div>")
-        elif line.startswith("@@"):
-            html_lines.append(f"<div class=\"diff-hunk\">{escaped}</div>")
-        elif line.startswith("diff ") or line.startswith("index "):
-            html_lines.append(f"<div class=\"diff-meta\">{escaped}</div>")
-        else:
-            html_lines.append(f"<div>{escaped}</div>")
-    
-    return f"<h2>Git Diff</h2><pre class=\"git-diff\">{''.join(html_lines)}</pre>"
-    """Get git blame info for a specific file and line."""
-    import subprocess
-    try:
-        result = subprocess.run(
-            ["git", "blame", "-L", f"{line},{line}", "--porcelain", file_path],
-            capture_output=True, text=True, cwd=root, timeout=10
-        )
-        if result.returncode != 0:
-            return ""
-        for line_text in result.stdout.splitlines():
-            if line_text.startswith("author "):
-                return line_text[7:]
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        pass
-    return ""
-    """Generate a unified diff patch for auto-fixable findings."""
-    import difflib
-    patch_lines = []
-    patched_files = set()
-    
-    fixable_rules = {
-        "bare-except": lambda line: line.replace("except:", "except Exception:"),
-        "commented-code": None,  # handled separately
-    }
-    
-    for finding in report.findings:
-        if finding.rule not in fixable_rules or not finding.file or not finding.line:
-            continue
-        try:
-            path = Path(finding.file)
-            if not path.is_file():
-                continue
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-        except (OSError, UnicodeDecodeError):
-            continue
-        
-        if finding.rule == "bare-except":
-            idx = finding.line - 1
-            if 0 <= idx < len(lines) and "except:" in lines[idx]:
-                original = lines[idx]
-                fixed = original.replace("except:", "except Exception:")
-                if original != fixed:
-                    diff = difflib.unified_diff(
-                        [original], [fixed],
-                        fromfile=f"a/{finding.file}",
-                        tofile=f"b/{finding.file}",
-                        lineterm=""
-                    )
-                    patch_lines.extend(diff)
-                    patch_lines.append("")
-                    patched_files.add(finding.file)
-    
-    if patch_lines:
-        atomic_write_text(outdir / "report.patch", "\n".join(patch_lines))
-    """Generate VS Code diagnostics JSON file."""
-    diagnostics = []
-    for finding in report.findings:
-        diagnostics.append({
-            "file": finding.file,
-            "line": finding.line,
-            "severity": "error" if finding.severity in ("high", "critical") else "warning" if finding.severity == "medium" else "info",
-            "message": finding.message,
-            "source": "CodeAudit",
-            "code": finding.rule,
-            "category": finding.category,
-        })
-    for finding in report.baseline_findings:
-        diagnostics.append({
-            "file": finding.file,
-            "line": finding.line,
-            "severity": "info",
-            "message": f"[baseline] {finding.message}",
-            "source": "CodeAudit",
-            "code": finding.rule,
-            "category": finding.category,
-        })
-    data = {"version": "1.0", "diagnostics": diagnostics}
-    atomic_write_text(outdir / "report.vscode.json", json.dumps(data, ensure_ascii=False, indent=2))
-    failures = 0
-    cases = []
-    for finding in report.findings:
-        failed = finding.severity in ("high", "critical")
-        if failed:
-            failures += 1
-        body = ""
-        if failed:
-            body = (f'<failure message="{xml_escape(finding.message)}" '
-                    f'type="{xml_escape(finding.rule)}">{xml_escape(finding.message)}</failure>')
-        cases.append(f'  <testcase name="{xml_escape(finding.rule)}" '
-                     f'file="{xml_escape(finding.file)}" line="{finding.line}">{body}</testcase>')
-    xml = ("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-           f"<testsuite name=\"CodeAudit\" tests=\"{len(report.findings)}\" "
-           f"failures=\"{failures}\" errors=\"0\">\n"
-           + "\n".join(cases) + "\n</testsuite>\n")
-    atomic_write_text(outdir / "report.junit.xml", xml)
 
 
 def _append_markdown_history(markdown, history, delta):
@@ -849,7 +727,8 @@ def _git_diff_html(root):
     try:
         result = subprocess.run(
             ['git', 'diff', 'HEAD'],
-            capture_output=True, text=True, cwd=root, timeout=30
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            cwd=root, timeout=30
         )
         if result.returncode != 0 or not result.stdout.strip():
             return ''
