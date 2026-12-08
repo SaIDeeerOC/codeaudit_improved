@@ -1,12 +1,15 @@
 import hashlib
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 from .config import config_fingerprint
-from .core import PROJECT_ROOT, run
+from .core import PROJECT_ROOT
 
-VERSION_COMMANDS = {
+
+VERSION_COMMANDS: dict[str, list[str]] = {
     "ruff": ["ruff", "--version"],
     "bandit": ["bandit", "--version"],
     "semgrep": ["semgrep", "--version"],
@@ -16,10 +19,22 @@ VERSION_COMMANDS = {
 VERSION_RE = re.compile(r"\d+(?:\.\d+)*")
 
 
-def collect_tool_versions():
-    versions, errors = {}, {}
+def _run_tool(command: list[str], timeout: int = 20) -> tuple[int, str, str] | None:
+    if shutil.which(command[0]) is None:
+        return None
+    try:
+        p = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+
+
+def collect_tool_versions() -> tuple[dict[str, str], dict[str, str]]:
+    versions: dict[str, str] = {}
+    errors: dict[str, str] = {}
     for tool, command in VERSION_COMMANDS.items():
-        result = run(command, timeout=20)
+        result = _run_tool(command, timeout=20)
         if result is None:
             continue
         code, stdout, stderr = result
@@ -31,12 +46,12 @@ def collect_tool_versions():
     return versions, errors
 
 
-def version_satisfies(version, constraint):
+def version_satisfies(version: str | None, constraint: str) -> bool:
     if not version:
         return False
     actual = tuple(int(part) for part in version.split("."))
 
-    def compare(operator, expected_text):
+    def compare(operator: str, expected_text: str) -> bool:
         expected = tuple(int(part) for part in expected_text.split("."))
         size = max(len(actual), len(expected))
         left = actual + (0,) * (size - len(actual))
@@ -53,7 +68,7 @@ def version_satisfies(version, constraint):
                if (match := re.fullmatch(r"\s*(==|!=|>=|<=|>|<|~=)\s*(\d+(?:\.\d+)*)\s*", part)))
 
 
-def _rules_fingerprint(cfg):
+def _rules_fingerprint(cfg: dict[str, object]) -> str | None:
     configured = cfg["tools"]["semgrep_config"]
     if configured == "auto":
         return None
@@ -71,17 +86,18 @@ def _rules_fingerprint(cfg):
     return digest.hexdigest()
 
 
-def build_provenance(root, config_path, cfg, tool_versions):
-    commit_result = run(["git", "-C", str(root), "rev-parse", "HEAD"], timeout=20)
-    branch_result = run(["git", "-C", str(root), "branch", "--show-current"], timeout=20)
-    app_revision = run(
+def build_provenance(root: Path | str, config_path: str | Path | None,
+                     cfg: dict[str, object], tool_versions: dict[str, str]) -> dict[str, object]:
+    commit_result = _run_tool(["git", "-C", str(root), "rev-parse", "HEAD"], timeout=20)
+    branch_result = _run_tool(["git", "-C", str(root), "branch", "--show-current"], timeout=20)
+    app_revision = _run_tool(
         ["git", "-C", str(PROJECT_ROOT), "describe", "--tags", "--always", "--dirty"], timeout=20)
     commit = commit_result[1].strip() if commit_result and commit_result[0] == 0 else None
     branch = branch_result[1].strip() if branch_result and branch_result[0] == 0 else None
     app_version = (app_revision[1].strip()
                    if app_revision and app_revision[0] == 0 and app_revision[1].strip()
                    else "unversioned")
-    metadata_errors = []
+    metadata_errors: list[str] = []
     try:
         rules_fingerprint = _rules_fingerprint(cfg)
     except OSError as error:

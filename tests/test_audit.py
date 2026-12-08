@@ -1,12 +1,13 @@
 import json
 import shutil
+import subprocess
 import tempfile
 import unittest
 from datetime import date
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from bench.bench import _create_work_dir
 from codeaudit.baseline import baseline_diff, build_baseline, load_baseline, write_baseline
@@ -363,12 +364,17 @@ class ScanTests(unittest.TestCase):
             cfg["scan"]["exclude_dirs"].append("vendor")
             calls = []
 
-            def fake_run(command, cwd):
+            def fake_run(command, cwd=None, **kwargs):
                 self.assertEqual(cwd, root)
                 calls.append(command)
-                return 0, "[]", ""
+                result = MagicMock()
+                result.returncode = 0
+                result.stdout = "[]"
+                result.stderr = ""
+                return result
 
-            with patch("codeaudit.scanners.run", side_effect=fake_run):
+            with patch("shutil.which", return_value="/usr/bin/ruff"), \
+                 patch("subprocess.run", side_effect=fake_run):
                 self.assertEqual(tool_ruff(root, cfg), [])
             self.assertEqual(len(calls), 1)
             self.assertIn(str(good), calls[0])

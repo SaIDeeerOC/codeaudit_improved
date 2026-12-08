@@ -161,6 +161,23 @@ built-in Python and pattern scanners only; optional external tools do not affect
 - No taint/data-flow analysis: the rules flag dangerous constructs, not proven exploitability.
 - Files larger than `max_file_kb` (1 MB) are skipped in the working-tree scan.
 
+#### Regex rule limitations
+
+Built-in secret and vulnerability rules for non-Python languages use regular expressions.
+This means the following specific limitations:
+
+- **No multi-line context.** A secret split across multiple lines (e.g. concatenated string
+  literals) will not be found.
+- **No semantic understanding.** A regex cannot distinguish a real key from a test value, a
+  string in a comment, or an example in documentation — false positives will occur.
+- **No data-flow analysis.** A rule flags a dangerous construct (e.g. `eval(...)`) but does not
+  check whether the argument comes from an untrusted source.
+- **Approximate language matching.** Patterns for JS, C/C++, PHP, Java, Go, Rust, Ruby, C#,
+  and shell are hand-written and may miss non-standard constructs or match benign code.
+
+For languages other than Python, we recommend using `semgrep` with local rules and native
+linters (bandit, shellcheck, etc.) rather than relying solely on the built-in regex rules.
+
 ## Documentation
 
 Course project documentation is in Russian: [README.md](README.md) (primary) and

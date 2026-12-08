@@ -1,24 +1,35 @@
 import re
+import shutil
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .core import Finding, progress, run
+from .core import Finding, progress
 from .scanners import scan_text_for_secrets
 
 
-def git(root, *args, inp=None):
-    result = run(["git", "-C", str(root), *args], inp=inp, timeout=300)
-    return None if result is None or result[0] != 0 else result[1]
+def git(root: str | Path, *args: str, inp: str | None = None) -> str | None:
+    if shutil.which("git") is None:
+        return None
+    try:
+        p = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=300,
+                           stdin=None if inp is None else subprocess.PIPE, input=inp)
+        code, stdout, stderr = p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        code, stdout, stderr = 124, "", "timeout"
+    return None if code != 0 else stdout
 
 
-def git_audit(root, cfg):
+def git_audit(root: str | Path, cfg: dict[str, object]) -> list[Finding]:
     git_cfg = cfg["git"]
-    findings = []
+    findings: list[Finding] = []
     log = git(root, "log", "--all", "--numstat",
               "--format=@@%H\x1f%an\x1f%ae\x1f%cn\x1f%at\x1f%G?\x1f%s")
     if log is None:
         return [Finding("git", "git-audit", "info", "no-history", "Нет .git или история пуста")]
-    commits, current = [], None
+    commits: list[dict[str, object]] = []
+    current: dict[str, object] | None = None
     for line in log.splitlines():
         if line.startswith("@@"):
             fields = line[2:].split("\x1f", 6)
@@ -36,33 +47,33 @@ def git_audit(root, cfg):
     progress(f"git-audit: в истории {len(commits)} коммитов")
     unsigned = 0
     for commit in commits:
-        subject = commit["s"].strip()
-        if len(subject) < git_cfg["min_message_len"] or subject.lower() in git_cfg["weak_messages"]:
+        subject = str(commit["s"]).strip()
+        if len(subject) < int(git_cfg["min_message_len"]) or subject.lower() in list(git_cfg["weak_messages"]):
             findings.append(Finding("git", "git-audit", "low", "weak-message",
-                                    f"Неинформативное сообщение коммита: «{subject}»", commit=commit["h"]))
-        if len(commit["files"]) > git_cfg["max_files_per_commit"]:
+                                    f"Неинформативное сообщение коммита: «{subject}»", commit=str(commit["h"])))
+        if len(commit["files"]) > int(git_cfg["max_files_per_commit"]):
             findings.append(Finding("git", "git-audit", "medium", "huge-commit",
-                                    f"Коммит затрагивает {len(commit['files'])} файлов", commit=commit["h"]))
+                                    f"Коммит затрагивает {len(commit['files'])} файлов", commit=str(commit["h"])))
         if commit["at"] > now + 86400:
             findings.append(Finding("git", "git-audit", "medium", "future-date",
-                                    "Дата коммита в будущем (подмена времени?)", commit=commit["h"]))
+                                    "Дата коммита в будущем (подмена времени?)", commit=str(commit["h"])))
         if commit["an"] != commit["cn"]:
             findings.append(Finding("git", "git-audit", "info", "author-committer-differ",
-                                    f"Автор «{commit['an']}» ≠ коммитер «{commit['cn']}»", commit=commit["h"]))
+                                    f"Автор «{commit['an']}» ≠ коммитер «{commit['cn']}»", commit=str(commit["h"])))
         if commit["sig"] == "N":
             unsigned += 1
-        forbidden = {extension.lower() for extension in git_cfg["forbidden_ext"]}
+        forbidden = {str(extension).lower() for extension in list(git_cfg["forbidden_ext"])}
         for filename in commit["files"]:
             if Path(filename).suffix.lower() in forbidden or Path(filename).name in (".env", "id_rsa"):
                 findings.append(Finding("git", "git-audit", "high", "forbidden-file",
                                         "В историю попал потенциально чувствительный/бинарный файл",
-                                        filename, 0, commit["h"]))
+                                        filename, 0, str(commit["h"])))
     if commits and unsigned == len(commits):
         findings.append(Finding("git", "git-audit", "info", "unsigned-commits",
                                 "Ни один коммит не подписан (GPG/SSH)"))
-    emails = {}
+    emails: dict[str, set[str]] = {}
     for commit in commits:
-        emails.setdefault(commit["an"], set()).add(commit["ae"])
+        emails.setdefault(str(commit["an"]), set()).add(str(commit["ae"]))
     for author, addresses in emails.items():
         if len(addresses) > 2:
             findings.append(Finding("git", "git-audit", "low", "many-emails",
@@ -73,15 +84,16 @@ def git_audit(root, cfg):
         checked = git(root, "cat-file", "--batch-check=%(objecttype) %(objectsize) %(rest)", inp=objects) or ""
         for line in checked.splitlines():
             parts = line.split(" ", 2)
-            if len(parts) >= 2 and parts[0] == "blob" and int(parts[1]) > git_cfg["max_blob_mb"] * 1048576:
+            if len(parts) >= 2 and parts[0] == "blob" and int(parts[1]) > int(git_cfg["max_blob_mb"]) * 1048576:
                 findings.append(Finding("git", "git-audit", "medium", "large-blob",
                                         f"Объект {int(parts[1]) // 1048576} МБ в истории",
                                         parts[2] if len(parts) > 2 else ""))
     progress("git-audit: сканирую патчи всей истории на секреты")
     patch = git(root, "log", "--all", "-p", "-U0", "--format=@@%H") or ""
-    commit_hash = filename = ""
+    commit_hash = ""
+    filename = ""
     line_number = 0
-    seen = set()
+    seen: set[tuple[str, str, str]] = set()
     commit_re = re.compile(r"^@@([0-9a-f]{40})$")
     hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
     for line in patch.splitlines():
@@ -95,7 +107,7 @@ def git_audit(root, cfg):
             filename = line[6:]
         elif line.startswith("+") and not line.startswith("+++"):
             for finding in scan_text_for_secrets(line[1:], filename, line_offset=line_number,
-                                                  commit=commit_hash, tool="git-history"):
+                                                   commit=commit_hash, tool="git-history"):
                 key = (finding.rule, filename, commit_hash)
                 if key not in seen:
                     seen.add(key)

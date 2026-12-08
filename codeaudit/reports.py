@@ -2,6 +2,7 @@ import csv
 import html
 import io
 import json
+import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
@@ -13,6 +14,18 @@ from xml.sax.saxutils import escape as xml_escape
 from .core import Finding, SEV, WEIGHT, atomic_write_text
 from .fingerprints import fingerprinted_findings
 from .suppressions import SuppressedFinding
+
+# Load HTML template
+_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "report.html"
+_HTML_TEMPLATE = _TEMPLATE_PATH.read_text(encoding="utf-8") if _TEMPLATE_PATH.exists() else ""
+_TEMPLATE_PLACEHOLDER = re.compile(r"\{\{\s*(\w+)\s*\}\}")
+
+def _render_html_template(**kwargs):
+    """Render HTML template, substituting {{ key }} placeholders from kwargs."""
+    def substitute(match):
+        return str(kwargs.get(match.group(1), match.group(0)))
+    return _TEMPLATE_PLACEHOLDER.sub(substitute, _HTML_TEMPLATE)
+
 
 REMEDIATION = {
     "dangerous-eval": "Замените динамическое выполнение явным разбором допустимых операций.",
@@ -830,206 +843,6 @@ def _html_table(report):
             f"<tbody>{''.join(body_rows)}</tbody></table>")
 
 
-_HTML_SCRIPT = """<script>
-function toggleFile(header){const file=header.dataset.file;const collapsed=header.classList.toggle('collapsed');
-header.querySelector('.arrow').textContent=collapsed?'&#9658;':'&#9660;';
-let el=header.nextElementSibling;while(el&&!el.classList.contains('file-header')){if(el.dataset.file===file)el.hidden=collapsed;el=el.nextElementSibling;}}
-function copyText(text){if(navigator.clipboard&&navigator.clipboard.writeText){return navigator.clipboard.writeText(text);}
-const ta=document.createElement('textarea');ta.value=text;document.body.appendChild(ta);ta.select();
-try{document.execCommand('copy');}finally{ta.remove();}}
-function setAriaSort(btn){const dir=btn.dataset.direction;
-document.querySelectorAll('[data-sort]').forEach(b=>b.removeAttribute('aria-sort'));
-if(dir==='asc')btn.setAttribute('aria-sort','ascending');
-else if(dir==='desc')btn.setAttribute('aria-sort','descending');
-}
-function showToast(btn, msg){const old=btn.textContent;btn.textContent=msg;setTimeout(()=>btn.textContent=old,1500);}
-(()=>{const rows=[...document.querySelectorAll('#findings tbody tr:not(.file-header)')];
-const headers=[...document.querySelectorAll('#findings tbody tr.file-header')];
-const controls=['search','severity','category','status','file-filter','rule-filter'].map(id=>document.getElementById(id)).filter(Boolean);
-const update=()=>{const q=(document.getElementById('search').value||'').toLocaleLowerCase();
-const regexMode=document.getElementById('regex-mode')?.checked;
-let re=null;if(regexMode&&q){try{re=new RegExp(q,'i');}catch(e){re=null;}}
-let activeFilter=false;controls.forEach(c=>{if(c.id!=='search'&&c.value)activeFilter=true;});
-let visible=0;for(const row of rows){let searchOk=true;
-if(q){if(re){searchOk=re.test(row.dataset.search);}else{searchOk=row.dataset.search.toLocaleLowerCase().includes(q);}}
-const filterOk=controls.every(c=>{
-if(c.id==='search'||c.id==='regex-mode')return true;
-if(!c.value)return true;
-if(c.id==='file-filter')return row.dataset.file===c.value;
-if(c.id==='rule-filter')return row.dataset.rule===c.value;
-return row.dataset[c.id]===c.value;
-});
-const ok=searchOk&&filterOk;
-row.hidden=!ok;if(ok)visible++;}
-for(const header of headers){let hasVisible=false;let el=header.nextElementSibling;
-while(el&&!el.classList.contains('file-header')){if(!el.hidden){hasVisible=true;break;}el=el.nextElementSibling;}
-if(q||activeFilter){header.hidden=!hasVisible;if(hasVisible)header.classList.remove('collapsed');header.querySelector('.arrow').textContent='&#9660;';}
-else{header.hidden=false;}}
-document.getElementById('result-count').textContent=`\u041f\u043e\u043a\u0430\u0437\u0430\u043d\u043e ${visible} \u0438\u0437 ${rows.length}`;};
-for(const control of controls)control.addEventListener(control.tagName==='SELECT'?'change':'input',update);
-document.getElementById('regex-mode')?.addEventListener('change',update);
-// Multi-sort with Shift+click
-let sortState=[];
-function applySort(){
-const severityOrder=['critical','high','medium','low','info'];
-rows.sort((a,b)=>{
-for(const s of sortState){
-const col=s.col,direction=s.dir;
-const x=a.cells[col].textContent.trim(),y=b.cells[col].textContent.trim();
-let cmp=0;
-if(col===0)cmp=severityOrder.indexOf(x)-severityOrder.indexOf(y);
-else cmp=x.localeCompare(y,undefined,{numeric:true,sensitivity:'base'});
-if(cmp!==0)return cmp*direction;
-}
-return 0;
-});
-const tbody=document.querySelector('#findings tbody');
-for(const row of rows)tbody.appendChild(row);
-update();
-}
-function updateSortIndicators(){
-document.querySelectorAll('[data-sort]').forEach(btn=>{
-const idx=sortState.findIndex(s=>s.col===Number(btn.dataset.sort));
-if(idx>=0){btn.dataset.direction=sortState[idx].dir===1?'desc':'asc';
-btn.setAttribute('aria-sort',sortState[idx].dir===1?'descending':'ascending');
-btn.textContent=btn.textContent.replace(/\\s*\\d+$/,'')+' '+(idx+1);
-}else{btn.removeAttribute('aria-sort');btn.textContent=btn.textContent.replace(/\\s*\\d+$/,'');}
-});
-}
-for(const button of document.querySelectorAll('[data-sort]'))button.addEventListener('click',e=>{
-const column=Number(button.dataset.sort);
-const existing=sortState.find(s=>s.col===column);
-if(e.shiftKey){
-if(existing){existing.dir*=-1;}else{sortState.push({col:column,dir:1});}
-}else{
-sortState=existing?[{col:column,dir:existing.dir*-1}]:[{col:column,dir:1}];
-}
-updateSortIndicators();
-applySort();
-});
-document.getElementById('copy-table').addEventListener('click',()=>{
-const visibleRows=rows.filter(r=>!r.hidden);
-const header=['Sev','Категория','Инструмент','Правило','Место','Описание','Что проверить','Статус / причина'].join('\\t');
-const data=visibleRows.map(r=>r.dataset.rowTsv||'').join('\\n');
-copyText(header+'\\n'+data);
-showToast(document.getElementById('copy-table'), 'Скопировано!');
-});
-document.querySelectorAll('.copy-row').forEach(btn=>btn.addEventListener('click',e=>{
-e.stopPropagation();
-const row=btn.closest('tr');
-copyText(row.dataset.rowTsv||'');
-showToast(btn, '✓');
-}));
-// Severity cards click -> filter
-document.querySelectorAll('.sev-card').forEach(card=>{
-card.addEventListener('click',()=>{
-const sev=card.dataset.severity;
-const sel=document.getElementById('severity');
-if(sel){sel.value=sev;sel.dispatchEvent(new Event('change'));}
-});
-card.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')card.click();});
-});
-// Column toggle with localStorage
-const COL_STORAGE='codeaudit-cols';
-const DEFAULT_COLS=[1,2,3,4,5,6,7];
-function loadCols(){try{const v=JSON.parse(localStorage.getItem(COL_STORAGE));return Array.isArray(v)?v:DEFAULT_COLS;}catch{return DEFAULT_COLS;}}
-function saveCols(cols){localStorage.setItem(COL_STORAGE,JSON.stringify(cols));}
-function applyCols(cols){
-document.querySelectorAll('th[data-col],td[data-col]').forEach(el=>{
-const col=Number(el.dataset.col);
-if(col===0||col===8)return; // Sev and copy btn column always visible
-el.hidden=!cols.includes(col);
-});
-const checkboxes=document.querySelectorAll('#col-toggle input[data-col]');
-checkboxes.forEach(cb=>{cb.checked=cols.includes(Number(cb.dataset.col));});
-updateColCount(cols);
-}
-function updateColCount(cols){const el=document.getElementById('col-count');if(el)el.textContent=`(${cols.length+1}/8)`;} // +1 for Sev
-// Initialize column toggle
-const savedCols=loadCols();
-applyCols(savedCols);
-document.querySelectorAll('#col-toggle input[data-col]').forEach(cb=>{
-cb.addEventListener('change',()=>{
-const col=Number(cb.dataset.col);
-let cols=loadCols();
-if(cb.checked){if(!cols.includes(col))cols.push(col);}
-else{cols=cols.filter(c=>c!==col);}
-cols.sort((a,b)=>a-b);
-saveCols(cols);
-applyCols(cols);
-});
-});
-// Export CSV
-document.getElementById('export-csv').addEventListener('click',()=>{
-const visibleRows=rows.filter(r=>!r.hidden);
-if(!visibleRows.length){alert('Нет видимых строк для экспорта');return;}
-const header=['Sev','Категория','Инструмент','Правило','Место','Описание','Что проверить','Статус / причина'];
-const data=visibleRows.map(r=>r.dataset.rowTsv||'');
-const csv=header.join('\\t')+'\\n'+data.join('\\n');
-copyText(csv);
-showToast(document.getElementById('export-csv'), 'CSV скопирован!');
-});
-// Export JSON
-document.getElementById('export-json').addEventListener('click',()=>{
-const visibleRows=rows.filter(r=>!r.hidden);
-if(!visibleRows.length){alert('Нет видимых строк для экспорта');return;}
-const keys=['severity','category','tool','rule','location','message','remediation','status'];
-const data=visibleRows.map(r=>{
-const vals=(r.dataset.rowTsv||'').split('\\t');
-const obj={};
-keys.forEach((k,i)=>{obj[k]=vals[i]||'';});
-return obj;
-});
-const json=JSON.stringify(data,null,2);
-copyText(json);
-showToast(document.getElementById('export-json'), 'JSON скопирован!');
-});
-// Export MD
-document.getElementById('export-md').addEventListener('click',()=>{
-const visibleRows=rows.filter(r=>!r.hidden);
-if(!visibleRows.length){alert('Нет видимых строк для экспорта');return;}
-const header=['| Sev | Категория | Инструмент | Правило | Место | Описание |', '|---|---|---|---|---|---|'];
-const data=visibleRows.map(r=>{
-const vals=(r.dataset.rowTsv||'').split('\\t');
-return '| '+vals.slice(0,6).join(' | ')+' |';
-});
-const md=header.join('\\n')+'\\n'+data.join('\\n');
-copyText(md);
-showToast(document.getElementById('export-md'), 'MD скопирован!');
-});
-let focusedIndex=-1;
-function focusRow(idx){if(idx<0||idx>=rows.length)return;const row=rows[idx];if(row.hidden)return;
-row.focus();focusedIndex=idx;}
-document.addEventListener('keydown',e=>{
-if(e.target.tagName==='INPUT'||e.target.tagName==='SELECT')return;
-if(e.key==='ArrowDown'){e.preventDefault();focusRow(focusedIndex+1);}
-else if(e.key==='ArrowUp'){e.preventDefault();focusRow(focusedIndex-1);}
-else if(e.key==='Enter'||e.key===' '){const row=rows[focusedIndex];
-if(row&&!row.hidden){const btn=row.querySelector('.copy-row');if(btn)btn.click();}}
-});
-// Show git blame on row click
-rows.forEach(row=>{
-row.addEventListener('click',e=>{
-if(e.target.classList.contains('copy-row'))return;
-const key=row.dataset.file+':'+row.dataset.line;
-const author=(window.__blameData||{})[key];
-if(author){const tip=document.createElement('span');
-tip.textContent='Автор: '+author;
-tip.style.cssText='position:absolute;background:var(--head-bg);border:1px solid var(--border);padding:4px 8px;border-radius:4px;font-size:12px;z-index:10;';
-row.style.position='relative';
-row.appendChild(tip);
-setTimeout(()=>tip.remove(),3000);}
-});
-});
-rows.forEach((row,i)=>{row.tabIndex=0;row.addEventListener('focus',()=>{focusedIndex=i;});});
-// Initialize aria-sort
-document.querySelectorAll('[data-sort]').forEach(setAriaSort);
-update();})();
-</script>"""
-
-
-
-
 def _git_diff_html(root):
     """Generate HTML for git diff with finding highlights."""
     import subprocess
@@ -1062,22 +875,7 @@ def _git_diff_html(root):
 
 
 
-def _write_html_report(report):
-    notes_html = ("<h2>Примечания</h2><ul>" +
-                  "".join(f"<li>{html.escape(str(note))}</li>" for note in report.notes) +
-                  "</ul>") if report.notes else ""
-    history_html = _history_html(report)
-    chart_html = _score_chart_svg(report)
-    trend_html = _severity_trend_svg(report)
-    git_diff_html = _git_diff_html(report.root)
-    coverage_html = _coverage_html(report.coverage)
-    changes_html = _changes_html(report.finding_changes)
-    provenance_html = _provenance_html(report.provenance)
-    severity_summary = ", ".join(
-        f"{key}: {value}" for key, value in report.severities.items())
-    severity_cards_html = _severity_cards_html(report)
-    theme_toggle = ('<button id="theme-toggle" type="button" style="float:right;margin-bottom:0.5em;'
-                    'padding:0.4em 0.8em;cursor:pointer">Тёмная тема</button>')
+def _write_html_report(outdir, report):
     # Compute git blame data for findings
     blame_data = {}
     if report.findings:
@@ -1092,14 +890,32 @@ def _write_html_report(report):
                 seen_files.add(finding.file)
             author = _get_git_blame(report.root, finding.file, finding.line)
             blame_data[key] = author
-    
+
     # Wrap sections in <details>
     def wrap_details(content, summary_text, open_by_default=False):
         if not content:
             return ""
         open_attr = " open" if open_by_default else ""
         return f"<details{open_attr}><summary>{summary_text}</summary>{content}</details>"
-    
+
+    notes_html = ("<h2>Примечания</h2><ul>" +
+                  "".join(f"<li>{html.escape(str(note))}</li>" for note in report.notes) +
+                  "</ul>") if report.notes else ""
+    history_html = _history_html(report)
+    chart_html = _score_chart_svg(report)
+    trend_html = _severity_trend_svg(report)
+    git_diff_html = _git_diff_html(report.root)
+    coverage_html = _coverage_html(report.coverage)
+    changes_html = _changes_html(report.finding_changes)
+    provenance_html = _provenance_html(report.provenance)
+    severity_summary = ", ".join(
+        f"{key}: {value}" for key, value in report.severities.items())
+    severity_cards_html = _severity_cards_html(report)
+    dashboard_html = _dashboard_html(report)
+    filters_html = _html_filters(report)
+    table_html = _html_table(report)
+
+    # Wrap sections in <details>
     history_html = wrap_details(history_html, "Динамика проверок")
     provenance_html = wrap_details(provenance_html, "Воспроизводимость")
     coverage_html = wrap_details(coverage_html, "Охват сканирования")
@@ -1112,103 +928,31 @@ def _write_html_report(report):
     if git_diff_html:
         git_diff_html = wrap_details(git_diff_html, "Git Diff")
 
-    return "".join((
-        f"<!doctype html><meta charset=utf-8><title>Audit</title>"
-        f"<style>"
-        f":root{{--bg:#ffffff;--fg:#202b36;--muted:#666;--border:#ccc;"
-        f"--head-bg:#eef4f8;--row-bg:#ffffff;--accent:#2f6f9f;--hover-bg:#e8f0fe}}"
-        f".dark{{--bg:#1e1e1e;--fg:#e8e8e8;--muted:#aaa;--border:#444;"
-        f"--head-bg:#2a2a2a;--row-bg:#252525;--hover-bg:#3a3a3a}}"
-        f"body{{font:14px sans-serif;margin:2em;color:var(--fg);background:var(--bg)}}"
-        f"table{{border-collapse:collapse;width:100%;margin-top:1em}}"
-        f"td,th{{border:1px solid var(--border);padding:6px 8px;text-align:left;vertical-align:top;"
-        f"background:var(--row-bg);color:var(--fg)}}"
-        f"th{{position:sticky;top:0;background:var(--head-bg);z-index:3;color:var(--fg)}}"
-        f".file-header{{position:sticky;top:2.5em;background:var(--head-bg);font-weight:bold;z-index:2}}"
-        f".filters{{display:flex;gap:.6em;flex-wrap:wrap;margin:1em 0;align-items:center}}"
-        f".filters input,.filters select{{padding:.5em;max-width:22em}}"
-        f"th button{{font:inherit;font-weight:bold;border:0;background:transparent;cursor:pointer;padding:0;color:var(--fg)}}"
-        f"tr[hidden],.file-header[hidden]{{display:none}}"
-        f".file-header{{cursor:pointer}}"
-        f".file-header .arrow{{margin-left:.4em}}"
-        f"tbody tr:not(.file-header):hover{{background:var(--hover-bg)}}"
-        f"tbody tr:focus{{outline:2px solid var(--accent);outline-offset:-2px;background:var(--hover-bg)}}"
-        f".copy-row{{font-size:0.9em;padding:0 0.3em;cursor:pointer;border:1px solid var(--border);background:var(--row-bg);border-radius:3px}}"
-        f".copy-row:hover{{background:var(--hover-bg)}}"
-        f"#copy-table{{padding:0.5em 0.8em;cursor:pointer;border:1px solid var(--border);background:var(--head-bg);border-radius:3px}}"
-        f".sev-cards{{display:flex;gap:.5em;flex-wrap:wrap;margin:1em 0}}"
-        f".sev-card{{flex:1;min-width:70px;padding:.8em;background:var(--row-bg);border:1px solid var(--border);border-radius:4px;text-align:center;cursor:pointer;transition:transform .1s,box-shadow .1s}}"
-        f".sev-card:hover{{transform:translateY(-2px);box-shadow:0 4px 8px rgba(0,0,0,.1)}}"
-        f".sev-card:focus{{outline:2px solid var(--accent);outline-offset:2px}}"
-        f".sev-count{{display:block;font-size:1.8em;font-weight:bold;color:var(--fg)}}"
-        f".sev-label{{font-size:.8em;color:var(--muted);text-transform:capitalize}}"
-        f"@media (max-width:600px){{.sev-card{{min-width:calc(50% - .25em)}}}}"
-        f".col-toggle{{border:1px solid var(--border);border-radius:4px;background:var(--row-bg);margin:.5em 0}}"
-        f".col-toggle summary{{padding:.5em 1em;cursor:pointer;font-weight:bold}}"
-        f".col-options{{display:flex;flex-wrap:wrap;gap:.8em;padding:.8em 1em}}"
-        f".col-options label{{display:flex;align-items:center;gap:.3em;font-size:.9em;cursor:pointer}}"
-        f"th[data-col],td[data-col]{{}}"
-        f"th[data-col][hidden],td[data-col][hidden]{{display:none !important}}"
-        f"details{{margin:1em 0;border:1px solid var(--border);border-radius:4px}}"
-        f"summary{{cursor:pointer;padding:.5em 1em;background:var(--head-bg);font-weight:bold;list-style:none}}"
-        f"summary::-webkit-details-marker{{display:none}}"
-        f"summary::marker{{content:none}}"
-        f"summary:hover{{background:var(--hover-bg)}}"
-        f"details > *:not(summary){{padding:1em}}"
-        f"details[open] summary::before{{content:'▼ '}}"
-        f"details:not([open]) summary::before{{content:'▶ '}}"
-        f".code-snippet{{font-family:monospace;font-size:12px;margin:.5em 0}}"
-        f".code-snippet pre{{background:var(--bg);padding:.5em;border-radius:4px;overflow-x:auto;margin:0}}"
-        f".code-snippet .line-num{{color:var(--muted);user-select:none}}"
-        f".code-snippet .problem-line{{background:rgba(255,0,0,.15);font-weight:bold}}"
-        f".code-snippet .problem-line .line-num{{color:#b00020}}"
-        f".diff-add{{background:rgba(0,128,0,.15);color:#2e7d32}}"
-        f".diff-del{{background:rgba(255,0,0,.15);color:#c62828}}"
-        f".diff-hunk{{color:var(--accent);font-weight:bold}}"
-        f".diff-meta{{color:var(--muted);font-style:italic}}"
-        f".git-diff{{font-family:monospace;font-size:12px;overflow-x:auto;max-height:400px;overflow-y:auto}}"
-        f".diff-new{{background:rgba(0,128,0,.1)}}"
-        f".diff-reopened{{background:rgba(255,165,0,.1)}}"
-        f".diff-resolved{{background:rgba(255,0,0,.1);text-decoration:line-through;opacity:.7}}"
-        f".dashboard{{display:flex;gap:.5em;flex-wrap:wrap;margin:1em 0}}"
-        f".dash-card{{flex:1;min-width:200px;padding:1em;background:var(--row-bg);border:1px solid var(--border);border-radius:4px}}"
-        f".dash-card h4{{margin:0 0 .5em 0;font-size:.9em;color:var(--muted)}}"
-        f".dash-card ul{{list-style:none;padding:0;margin:0}}"
-        f".dash-card li{{display:flex;justify-content:space-between;padding:.3em 0;border-bottom:1px solid var(--border)}}"
-        f".dash-card li:last-child{{border-bottom:none}}"
-        f".dash-count{{font-weight:bold;color:var(--accent)}}"
-        f"@media print{{"
-        f".filters,#theme-toggle,th button,.copy-row,.sev-cards,.col-toggle{{display:none}}"
-        f"tbody tr:not(.file-header){{background:transparent !important}}"
-        f"th,.file-header{{position:static}}"
-        f"table{{page-break-inside:auto}}"
-        f"tr{{page-break-inside:avoid;page-break-after:auto}}"
-        f"details{{display:block}}"
-        f"details > *:not(summary){{display:block}}"
-        f"}}"
-        f":focus-visible{{outline:2px solid var(--accent);outline-offset:2px}}"
-        f"</style>"
-        f"{theme_toggle}"
-        f"<h1>{html.escape(report.root.name)}: {report.score}/100 - gate "
-        f"{'OK' if report.gate_ok else 'FAILED'}</h1>"
-        f"<p>{severity_summary}</p>"
-        f"{severity_cards_html}"
-        f"<p>Сканирование {'полное' if report.scan_complete else 'неполное'}; "
-        f"baseline: {len(report.baseline_findings)}; "
-        f"исключено с причиной и сроком: {len(report.suppressed_findings)}</p>"
-        f"{_dashboard_html(report)}"
-        f"{notes_html}{provenance_html}{history_html}{chart_html}{trend_html}{git_diff_html}{changes_html}{coverage_html}"
-        f"{_html_filters(report)}{_html_table(report)}"
-        f"<script>window.__blameData={json.dumps(blame_data, ensure_ascii=False)};</script>"
-        f"{_HTML_SCRIPT}"
-        f"<script>(()=>{{const btn=document.getElementById('theme-toggle');"
-        f"const dark=localStorage.getItem('codeaudit-theme')==='dark'||"
-        f"(!localStorage.getItem('codeaudit-theme')&&window.matchMedia('(prefers-color-scheme: dark)').matches);"
-        f"if(dark)document.documentElement.classList.add('dark');"
-        f"btn.textContent=dark?'Светлая тема':'Тёмная тема';"
-        f"btn.addEventListener('click',()=>{{const isDark=document.documentElement.classList.toggle('dark');"
-        f"localStorage.setItem('codeaudit-theme',isDark?'dark':'light');"
-        f"btn.textContent=isDark?'Светлая тема':'Тёмная тема';}});}})();</script>"))
+    html_content = _render_html_template(
+        title=f"{html.escape(report.root.name)}: {report.score}/100",
+        repo_name=html.escape(report.root.name),
+        score=report.score,
+        gate_status='OK' if report.gate_ok else 'FAILED',
+        severity_summary=severity_summary,
+        severity_cards_html=severity_cards_html,
+        scan_status='полное' if report.scan_complete else 'неполное',
+        baseline_count=len(report.baseline_findings),
+        suppressed_count=len(report.suppressed_findings),
+        dashboard_html=dashboard_html,
+        notes_html=notes_html,
+        provenance_html=provenance_html,
+        history_html=history_html,
+        chart_html=chart_html,
+        trend_html=trend_html,
+        git_diff_html=git_diff_html,
+        changes_html=changes_html,
+        coverage_html=coverage_html,
+        filters_html=filters_html,
+        table_html=table_html,
+        blame_data=json.dumps(blame_data, ensure_ascii=False),
+        script_html="",  # Script is now in template
+    )
+    atomic_write_text(outdir / "report.html", html_content)
 
 
 def _changes_html(changes):
@@ -1367,7 +1111,7 @@ def write_reports(outdir, root, findings, score, gate_ok, notes, history=None, d
     if "md" in formats:
         _write_markdown_report(outdir, report)
     if "html" in formats:
-        atomic_write_text(outdir / "report.html", _write_html_report(report))
+        _write_html_report(outdir, report)
     if "sarif" in formats:
         atomic_write_text(outdir / "report.sarif", json.dumps(_sarif_document(report), ensure_ascii=False, indent=2))
     if "csv" in formats:

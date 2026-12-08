@@ -1,9 +1,9 @@
 import os
 import stat
 import shutil
-import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,25 +34,25 @@ class CoverageIssue:
 
 
 class ScanCoverage:
-    def __init__(self):
-        self.files = set()
-        self._issues = {}
+    def __init__(self) -> None:
+        self.files: set[str] = set()
+        self._issues: dict[tuple[str, str], CoverageIssue] = {}
 
-    def add_file(self, path):
+    def add_file(self, path: str) -> None:
         self.files.add(path)
 
-    def add_issue(self, issue):
+    def add_issue(self, issue: CoverageIssue) -> None:
         self._issues[(issue.file, issue.reason)] = issue
 
     @property
-    def issues(self):
+    def issues(self) -> list[CoverageIssue]:
         return sorted(self._issues.values(), key=lambda issue: (issue.file, issue.reason))
 
     @property
-    def has_errors(self):
+    def has_errors(self) -> bool:
         return any(issue.blocks_gate for issue in self._issues.values())
 
-    def as_dict(self):
+    def as_dict(self) -> dict[str, object]:
         issues = [
             {"file": issue.file, "reason": issue.reason, "detail": issue.detail,
              "blocks_gate": issue.blocks_gate, **(
@@ -67,26 +67,13 @@ class ScanCoverage:
         }
 
 
-def run(cmd, cwd=None, timeout=600, inp=None):
-    """Run an optional external tool; return None if it is not installed."""
-    if shutil.which(cmd[0]) is None:
-        return None
-    try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                           timeout=timeout, input=inp, errors="replace",
-                           stdin=None if inp is not None else subprocess.DEVNULL)
-        return p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired:
-        return 124, "", "timeout"
-
-
-def progress(msg):
+def progress(msg: str) -> None:
     print(f"  ... {msg}", file=sys.stderr, flush=True)
 
 
-def atomic_write_text(path, text):
+def atomic_write_text(path: str | Path, text: str) -> None:
     path = Path(path)
-    temporary_path = None
+    temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", newline="\n", dir=path.parent,
@@ -105,12 +92,15 @@ def atomic_write_text(path, text):
                 pass
 
 
-def _record_file_error(coverage, root, path, reason, error):
+def _record_file_error(coverage: ScanCoverage | None, root: Path, path: Path,
+                       reason: str, error: Exception) -> None:
     if coverage is not None:
         coverage.add_issue(CoverageIssue(rel(root, path), reason, str(error), True))
 
 
-def iter_files(root, cfg, suffixes=None, skip=None, label="", coverage=None):
+def iter_files(root: str | Path, cfg: dict[str, object], suffixes: set[str] | None = None,
+               skip: set[str] | None = None, label: str = "",
+               coverage: ScanCoverage | None = None) -> Iterator[Path]:
     root = Path(root)
     root_resolved = root.resolve()
     ex = set(cfg["scan"]["exclude_dirs"])
@@ -118,10 +108,11 @@ def iter_files(root, cfg, suffixes=None, skip=None, label="", coverage=None):
     limit = cfg["scan"]["max_file_kb"] * 1024
     n = 0
 
-    def onerror(error):
-        _record_file_error(coverage, root, error.filename or root, "directory-read-error", error)
+    def onerror(error: OSError) -> None:
+        filename = getattr(error, 'filename', None) or root
+        _record_file_error(coverage, root, Path(filename), "directory-read-error", error)
 
-    def excluded(path):
+    def excluded(path: Path) -> bool:
         if ex & set(path.relative_to(root).parts):
             return True
         try:
@@ -179,8 +170,8 @@ def iter_files(root, cfg, suffixes=None, skip=None, label="", coverage=None):
             yield path
 
 
-def rel(root, p):
+def rel(root: str | Path, p: str | Path) -> str:
     try:
-        return str(Path(p).resolve().relative_to(root))
+        return str(Path(p).resolve().relative_to(Path(root)))
     except ValueError:
         return str(p)

@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from datetime import date
-import os
 from pathlib import Path, PureWindowsPath
+import os
 
 from .core import Finding
 
@@ -27,7 +27,7 @@ class SuppressedFinding:
     expires: str
 
 
-def _validate_entry(entry, index):
+def _validate_entry(entry: object, index: int) -> tuple[str, str, str]:
     required = {"rule", "file", "reason", "expires"}
     allowed = required | {"line"}
     if not isinstance(entry, dict) or required - set(entry) or set(entry) - allowed:
@@ -38,10 +38,10 @@ def _validate_entry(entry, index):
     return rule, filename, reason
 
 
-def _validate_filename(filename, index):
+def _validate_filename(filename: str, index: int) -> str:
     windows_path = PureWindowsPath(filename)
-    if Path(filename).is_absolute() or windows_path.is_absolute() or windows_path.drive \
-            or ".." in Path(filename.replace("\\", "/")).parts:
+    if Path(filename).is_absolute() or windows_path.is_absolute() \
+            or windows_path.drive or ".." in Path(filename.replace("\\", "/")).parts:
         raise ValueError(f"исключение #{index}: file должен быть относительным путём внутри репозитория")
     normalized = filename.replace("\\", "/")
     if not normalized or normalized in (".", "./") or normalized.endswith("/"):
@@ -49,7 +49,7 @@ def _validate_filename(filename, index):
     return _normalized_path(filename)
 
 
-def _parse_expiration(value, index):
+def _parse_expiration(value: object, index: int) -> date:
     if type(value) is date:
         return value
     if isinstance(value, str):
@@ -60,7 +60,7 @@ def _parse_expiration(value, index):
     raise ValueError(f"исключение #{index}: expires должен быть датой YYYY-MM-DD")
 
 
-def _parse_line(entry, index):
+def _parse_line(entry: dict[str, object], index: int) -> int:
     line = entry.get("line", 0)
     invalid = isinstance(line, bool) or not isinstance(line, int) or line < 0
     if invalid or ("line" in entry and line == 0):
@@ -68,7 +68,7 @@ def _parse_line(entry, index):
     return line
 
 
-def _parse_entry(entry, index):
+def _parse_entry(entry: dict[str, object], index: int) -> Suppression:
     rule, filename, reason = _validate_entry(entry, index)
     filename = _validate_filename(filename, index)
     expires = _parse_expiration(entry["expires"], index)
@@ -76,21 +76,21 @@ def _parse_entry(entry, index):
     return Suppression(rule.strip(), filename, reason.strip(), expires, line)
 
 
-def _normalized_path(path):
+def _normalized_path(path: str) -> str:
     normalized = str(path).replace("\\", "/")
     while normalized.startswith("./"):
         normalized = normalized[2:]
     return normalized.casefold() if os.name == "nt" else normalized
 
 
-def load_suppressions(path, today=None):
+def load_suppressions(path: str | Path, today: date | None = None) -> tuple[list[Suppression], list[Suppression]]:
     path = Path(path)
     if not path.exists():
         raise ValueError(f"файл исключений не найден: {path}")
     if tomllib is None:
         raise ValueError("для чтения файла исключений нужен Python 3.11+")
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        data = tomllib.loads(path.read_text(encoding="utf-8"))  # type: ignore[attr-defined]
     except (OSError, UnicodeError, ValueError) as error:
         raise ValueError(f"не удалось прочитать файл исключений {path}: {error}") from error
     if not isinstance(data, dict) or set(data) - {"suppressions"}:
@@ -100,7 +100,8 @@ def load_suppressions(path, today=None):
         raise ValueError("[[suppressions]] должен быть массивом таблиц")
 
     today = today or date.today()
-    suppressions, expired = [], []
+    suppressions: list[Suppression] = []
+    expired: list[Suppression] = []
     for index, entry in enumerate(entries, 1):
         suppression = _parse_entry(entry, index)
         if suppression.expires < today:
@@ -110,8 +111,10 @@ def load_suppressions(path, today=None):
     return suppressions, expired
 
 
-def apply_suppressions(findings, suppressions):
-    active, suppressed = [], []
+def apply_suppressions(findings: list[Finding], suppressions: list[Suppression]
+                       ) -> tuple[list[Finding], list[SuppressedFinding]]:
+    active: list[Finding] = []
+    suppressed: list[SuppressedFinding] = []
     for finding in findings:
         filename = _normalized_path(finding.file)
         match = next((item for item in suppressions

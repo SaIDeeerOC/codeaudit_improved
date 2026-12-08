@@ -6,6 +6,7 @@
 2 - ошибка запуска.
 """
 import argparse
+import concurrent.futures
 import json
 import os
 import sys
@@ -33,19 +34,24 @@ from codeaudit.scanners import (builtin_patterns, builtin_python, builtin_python
                                 tool_ruff, tool_semgrep, tool_shellcheck)
 from codeaudit.suppressions import apply_suppressions, load_suppressions
 
+StageFunction = tuple[str, object, bool]
 
-def _repo_identity(root):
+
+def _repo_identity(root: Path) -> str:
     return os.path.normcase(str(root.resolve()))
 
 
-def _quality_gate(findings, cfg, scan_complete):
+def _quality_gate(findings: list, cfg: dict[str, object],
+                  scan_complete: bool) -> tuple[int, int, bool]:
     score = score_of(findings)
     high = sum(finding.severity in ("high", "critical") for finding in findings)
-    passed = scan_complete and high <= cfg["gate"]["max_high"] and score >= cfg["gate"]["min_score"]
+    passed = scan_complete and high <= int(cfg["gate"]["max_high"]) and score >= int(cfg["gate"]["min_score"])
     return score, high, passed
 
 
-def _finding_records(findings, fingerprints=None):
+def _finding_records(findings: list,
+                     fingerprints: dict[int, str] | None = None
+                     ) -> list[dict[str, object]]:
     fingerprints = fingerprints or {
         id(finding): fingerprint for fingerprint, finding in fingerprinted_findings(findings)
     }
@@ -62,7 +68,7 @@ def _finding_records(findings, fingerprints=None):
     } for finding in findings]
 
 
-def _valid_history_entry(entry):
+def _valid_history_entry(entry: object) -> bool:
     if not isinstance(entry, dict):
         return False
     score = entry.get("score")
@@ -81,7 +87,10 @@ def _valid_history_entry(entry):
     return type(suppressed) is int and suppressed >= 0
 
 
-def _finding_lifecycle(current, previous_entries, scan_complete, fingerprints=None):
+def _finding_lifecycle(current: list, previous_entries: list[dict[str, object]],
+                       scan_complete: bool,
+                       fingerprints: dict[int, str] | None = None
+                       ) -> dict[str, object]:
     empty = {"available": False, "new": [], "reopened": [], "resolved": []}
     if not scan_complete:
         return empty
@@ -102,7 +111,7 @@ def _finding_lifecycle(current, previous_entries, scan_complete, fingerprints=No
     return {"available": True, "new": new, "reopened": reopened, "resolved": resolved}
 
 
-def _progress_text(completed, total, name, elapsed, width=20):
+def _progress_text(completed: int, total: int, name: str, elapsed: float, width: int = 20) -> str:
     percent = int(completed * 100 / total) if total else 100
     filled = int(width * completed / total) if total else width
     bar = "#" * filled + "-" * (width - filled)
@@ -110,33 +119,36 @@ def _progress_text(completed, total, name, elapsed, width=20):
 
 
 class _StageProgress:
-    def __init__(self, completed, total, name, started, no_progress=False):
+    def __init__(self, completed: int, total: int, name: str, started: float,
+                 no_progress: bool = False) -> None:
         self.completed = completed
         self.total = total
         self.name = name
         self.started = started
         self.stop_event = threading.Event()
-        self.thread = None
+        self.thread: threading.Thread | None = None
         self.failed = False
         self.no_progress = no_progress
 
-    def _render(self):
+    def _render(self) -> None:
         elapsed = time.monotonic() - self.started
         print("\r" + _progress_text(self.completed, self.total, self.name, elapsed),
               end="", file=sys.stderr, flush=True)
 
-    def __enter__(self):
+    def __enter__(self) -> "_StageProgress":
         if not self.no_progress and sys.stderr.isatty():
             self._render()
             self.thread = threading.Thread(target=self._tick, daemon=True)
             self.thread.start()
         return self
 
-    def _tick(self):
+    def _tick(self) -> None:
         while not self.stop_event.wait(1):
             self._render()
 
-    def __exit__(self, exc_type, exc_value, traceback):
+    def __exit__(self, exc_type: type[BaseException] | None,
+                 exc_value: BaseException | None,
+                 traceback: object) -> None:
         self.stop_event.set()
         if self.thread:
             self.thread.join()
@@ -147,7 +159,7 @@ class _StageProgress:
         print(prefix + text + status, file=sys.stderr, flush=True)
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("repo", nargs="?")
     parser.add_argument("--out", default="report")
@@ -170,6 +182,8 @@ def main(argv=None):
     parser.add_argument("--verbose", action="store_true", help="подробный вывод в консоль")
     parser.add_argument("--no-progress", action="store_true",
                         help="отключить прогресс-бар (полезно в не-tty и CI режимах)")
+    parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1),
+                        help="число параллельных сканирующих потоков")
     args = parser.parse_args(argv)
 
     allowed_formats = {"json", "md", "html", "sarif", "csv", "junit", "vscode", "patch", "all"}
@@ -277,41 +291,80 @@ def main(argv=None):
         ("builtin-secrets", builtin_secrets, True), ("git-audit", git_audit, False),
     ]
     reused_total = 0
-    for index, (name, function, coverage_aware) in enumerate(stages):
+    lock = threading.Lock()
+    parallel = args.jobs > 1
+
+    def run_stage(name: str, function, coverage_aware: bool) -> None:
+        nonlocal reused_total
         if not args.quiet:
-            print(f"[..] {name}: работаю...", flush=True)
-        stage_started = time.monotonic()
-        stage_failed = False
-        with _StageProgress(index, len(stages), name, stage_started,
-                            no_progress=args.no_progress) as stage_progress:
-            try:
-                if cache is not None and name in CACHEABLE:
-                    result, reused = cached_stage(name, function, root, cfg, cache, coverage=coverage)
+            with lock:
+                print(f"[..] {name}: работаю...", flush=True)
+        try:
+            if cache is not None and name in CACHEABLE:
+                result, reused = cached_stage(name, function, root, cfg, cache, coverage=coverage)
+                with lock:
                     reused_total += reused
                     if reused:
                         notes.append(f"{name}: из кэша переиспользовано файлов: {reused}")
-                else:
-                    result = function(root, cfg, coverage=coverage) if coverage_aware else function(root, cfg)
-                    reused = 0
-            except Exception as error:
-                failed_stages.append(name)
-                notes.append(f"{name}: ошибка {error!r}")
+            else:
+                result = function(root, cfg, coverage=coverage) if coverage_aware else function(root, cfg)
+                reused = 0
+        except Exception as error:
+            failed_stages.append(name)
+            notes.append(f"{name}: ошибка {error!r}")
+            with lock:
                 print(f"[!!] {name}: ошибка (подробно в отчёте)", file=sys.stderr, flush=True)
-                stage_progress.failed = True
-                stage_failed = True
-        if stage_failed:
-            continue
+            return
         if result is None:
-            notes.append(f"{name}: не установлен или не настроен - пропущен")
-            if name in required_tools:
-                requirement_failures.add(name)
+            with lock:
+                notes.append(f"{name}: не установлен или не настроен - пропущен")
+                if name in required_tools:
+                    requirement_failures.add(name)
+                if not args.quiet:
+                    print(f"[--] {name}: пропущен (не установлен/не настроен)", flush=True)
+            return
+        with lock:
             if not args.quiet:
-                print(f"[--] {name}: пропущен (не установлен/не настроен)", flush=True)
-            continue
-        if not args.quiet:
-            print(f"[ok] {name}: {len(result)}" +
-                  (f" (файлов из кэша: {reused})" if reused else ""))
-        findings.extend(result)
+                print(f"[ok] {name}: {len(result)}" +
+                      (f" (файлов из кэша: {reused})" if reused else ""))
+            findings.extend(result)
+
+    if parallel:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as executor:
+            futures = [executor.submit(run_stage, name, fn, cov)
+                       for name, fn, cov in stages]
+            concurrent.futures.wait(futures)
+    else:
+        for index, (name, function, coverage_aware) in enumerate(stages):
+            stage_started = time.monotonic()
+            with _StageProgress(index, len(stages), name, stage_started,
+                                no_progress=args.no_progress) as stage_progress:
+                try:
+                    if cache is not None and name in CACHEABLE:
+                        result, reused = cached_stage(name, function, root, cfg, cache, coverage=coverage)
+                        reused_total += reused
+                        if reused:
+                            notes.append(f"{name}: из кэша переиспользовано файлов: {reused}")
+                    else:
+                        result = function(root, cfg, coverage=coverage) if coverage_aware else function(root, cfg)
+                        reused = 0
+                except Exception as error:
+                    failed_stages.append(name)
+                    notes.append(f"{name}: ошибка {error!r}")
+                    print(f"[!!] {name}: ошибка (подробно в отчёте)", file=sys.stderr, flush=True)
+                    stage_progress.failed = True
+                    continue
+                if result is None:
+                    notes.append(f"{name}: не установлен или не настроен - пропущен")
+                    if name in required_tools:
+                        requirement_failures.add(name)
+                    if not args.quiet:
+                        print(f"[--] {name}: пропущен (не установлен/не настроен)", flush=True)
+                    continue
+                if not args.quiet:
+                    print(f"[ok] {name}: {len(result)}" +
+                          (f" (файлов из кэша: {reused})" if reused else ""))
+                findings.extend(result)
 
     if cache is not None:
         try:

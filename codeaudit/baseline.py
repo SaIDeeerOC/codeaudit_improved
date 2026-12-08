@@ -8,7 +8,7 @@ from .fingerprints import fingerprinted_findings
 BASELINE_VERSION = 1
 
 
-def build_baseline(repo_id, findings):
+def build_baseline(repo_id: str, findings: list) -> dict[str, object]:
     entries = []
     for fingerprint, finding in fingerprinted_findings(findings):
         entries.append({
@@ -26,7 +26,7 @@ def build_baseline(repo_id, findings):
     return {"version": BASELINE_VERSION, "repo_id": repo_id, "findings": entries}
 
 
-def load_baseline(path, repo_id=None):
+def load_baseline(path: str | Path, repo_id: str | None = None) -> dict[str, object]:
     path = Path(path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -44,7 +44,7 @@ def load_baseline(path, repo_id=None):
            for item in data["findings"]):
         raise ValueError(f"неверный список находок в baseline: {path}")
     required = ("category", "tool", "severity", "rule", "message", "file", "commit")
-    fingerprints = set()
+    fingerprints: set[str] = set()
     for item in data["findings"]:
         if (not re.fullmatch(r"[0-9a-f]{64}", item["fingerprint"])
                 or any(not isinstance(item.get(key), str) for key in required)
@@ -58,7 +58,7 @@ def load_baseline(path, repo_id=None):
     return data
 
 
-def baseline_diff(previous, updated):
+def baseline_diff(previous: dict[str, object], updated: dict[str, object]) -> tuple[list, list]:
     old = {item["fingerprint"]: item for item in previous["findings"]} if previous else {}
     new = {item["fingerprint"]: item for item in updated["findings"]}
     added = [new[key] for key in sorted(new.keys() - old.keys())]
@@ -66,7 +66,7 @@ def baseline_diff(previous, updated):
     return added, removed
 
 
-def write_baseline(path, data):
+def write_baseline(path: str | Path, data: dict[str, object]) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")

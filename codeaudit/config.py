@@ -9,7 +9,7 @@ try:
 except ImportError:
     tomllib = None
 
-DEFAULTS = {
+DEFAULTS: dict[str, dict[str, object]] = {
     "gate": {"max_high": 0, "min_score": 60},
     "scan": {"exclude_dirs": [".git", "node_modules", "venv", ".venv", "__pycache__", "dist", "build"],
              "max_file_kb": 1024},
@@ -31,7 +31,7 @@ DEFAULTS = {
 }
 
 
-def _validate_config(cfg):
+def _validate_config(cfg: dict[str, dict[str, object]]) -> None:
     expected = {section: set(values) for section, values in DEFAULTS.items()}
     for section, values in cfg.items():
         if section not in expected or not isinstance(values, dict):
@@ -40,7 +40,7 @@ def _validate_config(cfg):
         if unknown:
             raise ValueError(f"неизвестные параметры [{section}]: {', '.join(sorted(unknown))}")
 
-    def integer(section, name, minimum=0, maximum=None):
+    def integer(section: str, name: str, minimum: int = 0, maximum: int | None = None) -> None:
         value = cfg[section][name]
         if isinstance(value, bool) or not isinstance(value, int):
             raise ValueError(f"[{section}].{name} должен быть целым числом")
@@ -67,7 +67,7 @@ def _validate_config(cfg):
         raise ValueError("[tools].semgrep_config должен быть непустой строкой")
     if not isinstance(cfg["tools"]["offline"], bool):
         raise ValueError("[tools].offline должен быть логическим значением")
-    tool_names = {"ruff", "bandit", "semgrep", "gitleaks", "shellcheck"}
+    tool_names: set[str] = {"ruff", "bandit", "semgrep", "gitleaks", "shellcheck"}
     required = cfg["tools"]["required"]
     if not isinstance(required, list) or not all(
             isinstance(item, str) and item in tool_names for item in required):
@@ -83,7 +83,7 @@ def _validate_config(cfg):
                 raise ValueError(f"неверное ограничение версии для {name}: {constraint}")
 
     rules = cfg["scanning"]["rules"]
-    known_rules = {
+    known_rules: set[str] = {
         "new_secrets", "go_rules", "rust_rules", "ruby_rules", "csharp_rules",
         "style_magic_numbers", "style_commented_code", "style_dead_code",
     }
@@ -94,7 +94,7 @@ def _validate_config(cfg):
             raise ValueError(f"[scanning].rules.{name} должен быть логическим значением")
 
 
-def load_config(path):
+def load_config(path: str | Path | None) -> dict[str, dict[str, object]]:
     cfg = json.loads(json.dumps(DEFAULTS))
     if path and tomllib is None:
         print("Предупреждение: для чтения config.toml нужен Python 3.11+; "
@@ -103,7 +103,7 @@ def load_config(path):
     if path:
         try:
             with open(path, "rb") as f:
-                user_cfg = tomllib.load(f)
+                user_cfg = tomllib.load(f)  # type: ignore[attr-defined]
         except (OSError, ValueError) as e:
             raise ValueError(f"не удалось прочитать конфиг {path}: {e}") from e
         if not isinstance(user_cfg, dict):
@@ -116,7 +116,7 @@ def load_config(path):
     return cfg
 
 
-def config_fingerprint(config_path):
+def config_fingerprint(config_path: str | Path | None) -> str:
     digest = hashlib.sha256()
     if config_path:
         try:
