@@ -14,7 +14,7 @@ def git(root: str | Path, *args: str, inp: str | None = None) -> str | None:
     try:
         p = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=300,
-                           stdin=None if inp is None else subprocess.PIPE, input=inp)
+                           input=inp)
         code, stdout, stderr = p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         code, stdout, stderr = 124, "", "timeout"
