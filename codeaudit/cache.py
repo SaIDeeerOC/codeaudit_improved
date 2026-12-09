@@ -4,6 +4,7 @@ import sys
 import threading
 from dataclasses import asdict
 from pathlib import Path
+from typing import Optional
 
 from .config import config_fingerprint
 from .core import CoverageIssue, Finding, atomic_write_text, iter_files, rel
@@ -80,7 +81,7 @@ def cache_save(outdir: Path, cache: dict[str, object]) -> None:
 
 def cached_stage(name: str, fn, root: Path, cfg: dict[str, object], cache: dict[str, object],
                  coverage: CoverageIssue | None = None,
-                 lock: threading.Lock | None = None) -> tuple[list[Finding], int]:
+                 lock: Optional[threading.Lock] = None) -> tuple[list[Finding], int]:
     known = cache["stages"].get(name, {})
     if not isinstance(known, dict):
         known = {}
