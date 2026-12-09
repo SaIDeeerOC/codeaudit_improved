@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "codebase-design": {
+      "commit": "9169c92c5e536f285f006f878095963b4afc675e",
+      "computedHash": "d40f025dc1b0f2020663260f38f2bcb8d6ed3523afb11e5fda624b01238677e8",
+      "skillPath": "skills/engineering/codebase-design/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

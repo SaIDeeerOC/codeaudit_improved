@@ -1,6 +1,7 @@
 import hashlib
 import json
 import sys
+import threading
 from dataclasses import asdict
 from pathlib import Path
 
@@ -78,7 +79,8 @@ def cache_save(outdir: Path, cache: dict[str, object]) -> None:
 
 
 def cached_stage(name: str, fn, root: Path, cfg: dict[str, object], cache: dict[str, object],
-                 coverage: CoverageIssue | None = None) -> tuple[list[Finding], int]:
+                 coverage: CoverageIssue | None = None,
+                 lock: threading.Lock | None = None) -> tuple[list[Finding], int]:
     known = cache["stages"].get(name, {})
     if not isinstance(known, dict):
         known = {}
@@ -119,6 +121,10 @@ def cached_stage(name: str, fn, root: Path, cfg: dict[str, object], cache: dict[
             if coverage is not None:
                 coverage.add_issue(CoverageIssue(rel_path, "read-error", str(error), True))
             continue
-    cache["stages"][name] = current_stage  # type: ignore[index]
+    if lock is not None:
+        with lock:
+            cache["stages"][name] = current_stage  # type: ignore[index]
+    else:
+        cache["stages"][name] = current_stage  # type: ignore[index]
     replayed = [Finding(**finding) for entry in unchanged.values() for finding in entry["findings"]]
     return fresh + replayed, len(skip)

@@ -200,7 +200,7 @@ def tool_gitleaks(root: str | Path, cfg: dict[str, object]) -> list[Finding] | N
         max_megabytes = max(1, cfg["scan"]["max_file_kb"] // 1024)
         try:
             p = subprocess.run(
-                ["gitleaks", "git", "--log-opts", " ".join(pathspecs),
+                ["gitleaks", "git", "--log-opts", *pathspecs,
                  "--max-target-megabytes", str(max_megabytes), "--report-format", "json",
                  "--report-path", str(report_path), "--no-banner", "--exit-code", "0", str(root)],
                 cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",

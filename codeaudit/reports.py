@@ -240,23 +240,31 @@ def _write_csv_report(outdir, report):
     atomic_write_text(outdir / "report.csv", buffer.getvalue())
 
 
-def _get_git_blame(root, file_path, line):
-    """Get git blame info for a specific file and line."""
+def _get_git_blame_authors(root, file_path):
+    """Get line-to-author mapping for a file via a single git blame call."""
     import subprocess
     try:
         result = subprocess.run(
-            ["git", "blame", "-L", f"{line},{line}", "--porcelain", file_path],
+            ["git", "blame", "--porcelain", file_path],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            cwd=root, timeout=10
+            cwd=root, timeout=30
         )
         if result.returncode != 0:
-            return ""
+            return {}
+        authors = {}
+        current_line = None
         for line_text in result.stdout.splitlines():
-            if line_text.startswith("author "):
-                return line_text[7:]
+            parts = line_text.split(" ")
+            if len(parts) >= 4 and parts[0].startswith(("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f")):
+                try:
+                    current_line = int(parts[2])
+                except (ValueError, IndexError):
+                    current_line = None
+            elif line_text.startswith("author ") and current_line is not None:
+                authors[current_line] = line_text[7:]
+        return authors
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        pass
-    return ""
+        return {}
 
 
 def _write_vscode_report(outdir, report):
@@ -755,20 +763,18 @@ def _git_diff_html(root):
 
 
 def _write_html_report(outdir, report):
-    # Compute git blame data for findings
+    # Compute git blame data for findings (one git blame call per file)
     blame_data = {}
     if report.findings:
-        seen_files = set()
+        files_to_blame: dict[str, list[int]] = {}
         for finding in report.findings:
             if not finding.file or not finding.line:
                 continue
-            key = f"{finding.file}:{finding.line}"
-            if key in blame_data:
-                continue
-            if finding.file not in seen_files:
-                seen_files.add(finding.file)
-            author = _get_git_blame(report.root, finding.file, finding.line)
-            blame_data[key] = author
+            files_to_blame.setdefault(finding.file, []).append(finding.line)
+        for file_path, lines in files_to_blame.items():
+            authors = _get_git_blame_authors(report.root, file_path)
+            for line in lines:
+                blame_data[f"{file_path}:{line}"] = authors.get(line, "")
 
     # Wrap sections in <details>
     def wrap_details(content, summary_text, open_by_default=False):

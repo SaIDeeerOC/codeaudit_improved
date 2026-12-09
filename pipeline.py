@@ -301,7 +301,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[..] {name}: работаю...", flush=True)
         try:
             if cache is not None and name in CACHEABLE:
-                result, reused = cached_stage(name, function, root, cfg, cache, coverage=coverage)
+                result, reused = cached_stage(name, function, root, cfg, cache, coverage=coverage,
+                                              lock=lock)
                 with lock:
                     reused_total += reused
                     if reused:
@@ -341,7 +342,8 @@ def main(argv: list[str] | None = None) -> int:
                                 no_progress=args.no_progress) as stage_progress:
                 try:
                     if cache is not None and name in CACHEABLE:
-                        result, reused = cached_stage(name, function, root, cfg, cache, coverage=coverage)
+                        result, reused = cached_stage(name, function, root, cfg, cache, coverage=coverage,
+                                                      lock=lock)
                         reused_total += reused
                         if reused:
                             notes.append(f"{name}: из кэша переиспользовано файлов: {reused}")

@@ -1,5 +1,5 @@
+import copy
 import hashlib
-import json
 import re
 import sys
 from pathlib import Path
@@ -95,7 +95,7 @@ def _validate_config(cfg: dict[str, dict[str, object]]) -> None:
 
 
 def load_config(path: str | Path | None) -> dict[str, dict[str, object]]:
-    cfg = json.loads(json.dumps(DEFAULTS))
+    cfg = copy.deepcopy(DEFAULTS)
     if path and tomllib is None:
         print("Предупреждение: для чтения config.toml нужен Python 3.11+; "
               "используются значения по умолчанию", file=sys.stderr)
